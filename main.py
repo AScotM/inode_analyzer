@@ -1,1580 +1,2028 @@
 #!/usr/bin/env python3
-
-import os
-import sys
 import argparse
-import json
-import time
+import errno
+import math
+import re
+import resource
+import platform
+import collections
+import concurrent.futures as cf
+import datetime
+import fnmatch
+import grp
 import hashlib
 import heapq
+import json
+import os
 import pwd
-import grp
-from collections import defaultdict, Counter
-from pathlib import Path
-from datetime import datetime, timedelta
-import subprocess
-import stat
-import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
-import fnmatch
-import pickle
-from dataclasses import dataclass, field
-from typing import Dict, List, Tuple, Optional, Any, Set
 import signal
-import shlex
+import stat
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+VERSION = '4.1.0'
+STOP = threading.Event()
+KINDS = {
+    stat.S_IFREG: 'regular',
+    stat.S_IFDIR: 'directory',
+    stat.S_IFLNK: 'symlink',
+    stat.S_IFIFO: 'fifo',
+    stat.S_IFSOCK: 'socket',
+    stat.S_IFBLK: 'block',
+    stat.S_IFCHR: 'character',
+}
 
-try:
-    from rich.console import Console
-    from rich.table import Table
-    from rich.progress import Progress, SpinnerColumn, BarColumn, TextColumn, TimeElapsedColumn
-    from rich.panel import Panel
-    from rich import box
-    RICH_AVAILABLE = True
-    console = Console()
-except ImportError:
-    RICH_AVAILABLE = False
-    console = None
+def human(n):
+    v = float(n)
+    for unit in (
+        'B',
+        'KiB',
+        'MiB',
+        'GiB',
+        'TiB',
+        'PiB',
+    ):
+        if abs(v) < 1024 or unit == 'PiB':
+            return f'{v:.1f} {unit}'
+        v /= 1024
 
-try:
-    import humanize
-    HUMANIZE_AVAILABLE = True
-except ImportError:
-    HUMANIZE_AVAILABLE = False
+def identity(s):
+    return (s.st_dev, s.st_ino)
 
-try:
-    import matplotlib.pyplot as plt
-    import numpy as np
-    PLOT_AVAILABLE = True
-except ImportError:
-    PLOT_AVAILABLE = False
+def fingerprint(s):
+    return (
+        *identity(s),
+        s.st_size,
+        s.st_mtime_ns,
+        s.st_ctime_ns,
+    )
 
-try:
-    import xxhash
-    HASH_FAST_AVAILABLE = True
-except ImportError:
-    HASH_FAST_AVAILABLE = False
-
-
-@dataclass
-class FileMetadata:
-    path: str
-    size: int
-    mtime: datetime
-    atime: datetime
-    ctime: datetime
-    owner: str
-    group: str
-    permissions: str
-    extension: str = ''
-    checksum: Optional[str] = None
-
-
-@dataclass
-class DirectoryStats:
-    path: str
-    size: int
-    file_count: int
-    avg_file_size: float
-    largest_file: str
-    largest_file_size: int
-
-
-class ProgressTracker:
-    def __init__(self, total: int, description: str = "Processing"):
-        self.total = total
-        self.current = 0
-        self.description = description
-        self.start_time = time.time()
-        self.lock = threading.Lock()
-    
-    def update(self, n: int = 1):
-        with self.lock:
-            self.current += n
-    
-    def get_progress(self) -> Tuple[float, float]:
-        with self.lock:
-            elapsed = time.time() - self.start_time
-            if self.current > 0:
-                rate = self.current / elapsed
-                eta = (self.total - self.current) / rate if rate > 0 else 0
-            else:
-                eta = 0
-            return (self.current / self.total * 100 if self.total > 0 else 0, eta)
-    
-    def format_eta(self, seconds: float) -> str:
-        if seconds < 60:
-            return f"{seconds:.0f}s"
-        elif seconds < 3600:
-            return f"{seconds/60:.1f}m"
-        else:
-            return f"{seconds/3600:.1f}h"
-
-
-class InodeAnalyzer:
-    SIZE_CATEGORIES = {
-        '< 1 KB': (0, 1024),
-        '1 KB - 1 MB': (1024, 1024 * 1024),
-        '1 MB - 10 MB': (1024 * 1024, 10 * 1024 * 1024),
-        '10 MB - 100 MB': (10 * 1024 * 1024, 100 * 1024 * 1024),
-        '100 MB - 1 GB': (100 * 1024 * 1024, 1024 * 1024 * 1024),
-        '> 1 GB': (1024 * 1024 * 1024, float('inf'))
-    }
-    
-    AGE_CATEGORIES = {
-        'Today': 0,
-        'This week': 7,
-        'This month': 30,
-        'This year': 365,
-        '> 1 year': float('inf')
-    }
-    
-    def __init__(self, threads=4, follow_symlinks=False, exclude_patterns=None, quiet=False):
-        self.stats = {
-            'total_files': 0,
-            'total_dirs': 0,
-            'total_symlinks': 0,
-            'total_sockets': 0,
-            'total_fifos': 0,
-            'total_devices': 0,
-            'extensions': defaultdict(int),
-            'largest_files': [],
-            'oldest_files': [],
-            'newest_files': [],
-            'largest_dirs': [],
-            'permissions': defaultdict(int),
-            'owners': defaultdict(int),
-            'groups': defaultdict(int),
-            'age_distribution': defaultdict(int),
-            'size_distribution': defaultdict(int),
-            'duplicates': [],
-            'empty_files': 0,
-            'empty_dirs': 0,
-            'broken_symlinks': 0,
-            'permission_denied': 0,
-            'file_types': defaultdict(int)
-        }
-        self.threads = min(threads, os.cpu_count() * 2) if os.cpu_count() else threads
-        self.follow_symlinks = follow_symlinks
-        self.exclude_patterns = exclude_patterns or []
-        self.total_size = 0
-        self.lock = threading.Lock()
-        self.processed_paths = set()
-        self.processed_paths_limit = 1000000
-        self.file_metadata = {}
-        self.interrupted = False
-        self.quiet = quiet
-        self.start_time = None
-        self.owner_cache = {}
-        self.group_cache = {}
-        self.owner_cache_lock = threading.Lock()
-        self.group_cache_lock = threading.Lock()
-        
-        self.largest_files_heap = []
-        self.oldest_files_heap = []
-        self.newest_files_heap = []
-        
-        signal.signal(signal.SIGINT, self._handle_interrupt)
-    
-    def _handle_interrupt(self, signum, frame):
-        self.interrupted = True
-        if RICH_AVAILABLE and not self.quiet:
-            console.print("\n[yellow]Interrupt received, finishing current operations...[/yellow]")
-        elif not self.quiet:
-            print("\nInterrupt received, finishing current operations...")
-    
-    def _get_owner(self, uid):
-        with self.owner_cache_lock:
-            if uid not in self.owner_cache:
-                try:
-                    self.owner_cache[uid] = pwd.getpwuid(uid).pw_name
-                except:
-                    self.owner_cache[uid] = str(uid)
-            return self.owner_cache[uid]
-    
-    def _get_group(self, gid):
-        with self.group_cache_lock:
-            if gid not in self.group_cache:
-                try:
-                    self.group_cache[gid] = grp.getgrgid(gid).gr_name
-                except:
-                    self.group_cache[gid] = str(gid)
-            return self.group_cache[gid]
-    
-    def get_human_readable(self, value, is_bytes=True):
-        if HUMANIZE_AVAILABLE:
-            if is_bytes:
-                return humanize.naturalsize(value)
-            return humanize.intcomma(value)
-        return f"{value:,}"
-    
-    def _should_exclude(self, path: Path) -> bool:
-        str_path = str(path)
-        for pattern in self.exclude_patterns:
-            if fnmatch.fnmatch(str_path, pattern) or fnmatch.fnmatch(os.path.basename(str_path), pattern):
-                return True
-        return False
-    
-    def _estimate_items(self, path):
-        try:
-            escaped_path = shlex.quote(str(path))
-            result = subprocess.run(
-                ['sh', '-c', f'find {escaped_path} -type f -o -type d 2>/dev/null | wc -l'],
-                capture_output=True,
-                text=True,
-                timeout=5
-            )
-            return int(result.stdout.strip()) or 100000
-        except:
-            return 100000
-    
-    def _size_category_order(self, category):
-        order = {
-            '< 1 KB': 1,
-            '1 KB - 1 MB': 2,
-            '1 MB - 10 MB': 3,
-            '10 MB - 100 MB': 4,
-            '100 MB - 1 GB': 5,
-            '> 1 GB': 6
-        }
-        return order.get(category, 999)
-
-    def _age_category_order(self, category):
-        order = {
-            'Today': 1,
-            'This week': 2,
-            'This month': 3,
-            'This year': 4,
-            '> 1 year': 5
-        }
-        return order.get(category, 999)
-    
-    def _categorize_size(self, size):
-        if size < 1024:
-            return '< 1 KB'
-        elif size < 1024 * 1024:
-            return '1 KB - 1 MB'
-        elif size < 10 * 1024 * 1024:
-            return '1 MB - 10 MB'
-        elif size < 100 * 1024 * 1024:
-            return '10 MB - 100 MB'
-        elif size < 1024 * 1024 * 1024:
-            return '100 MB - 1 GB'
-        else:
-            return '> 1 GB'
-
-    def _categorize_age(self, mtime):
-        age = datetime.now() - mtime
-        if age.days < 1:
-            return 'Today'
-        elif age.days < 7:
-            return 'This week'
-        elif age.days < 30:
-            return 'This month'
-        elif age.days < 365:
-            return 'This year'
-        else:
-            return '> 1 year'
-    
-    def analyze_directory(self, path, sample_size=20, deep_scan=False, 
-                         find_duplicates=False, export_json=None, 
-                         generate_plot=None, age_days=None, save_state=None,
-                         load_state=None, max_depth=None):
-        
-        self.start_time = time.time()
-        
-        if load_state:
-            self.load_checkpoint(load_state)
-            return
-        
-        path = Path(path).resolve()
-        if not path.exists():
-            if RICH_AVAILABLE and not self.quiet:
-                console.print(f"[bold red]Path does not exist: {path}[/bold red]")
-            elif not self.quiet:
-                print(f"Error: Path does not exist: {path}")
-            return
-        
-        if RICH_AVAILABLE and not self.quiet:
-            console.rule(f"Inode Analyzer - {path}")
-            console.print(f"Mode: {'Deep' if deep_scan else 'Quick'}")
-            if find_duplicates:
-                console.print(f"Duplicate Detection: Enabled")
-            if max_depth:
-                console.print(f"Max Depth: {max_depth}")
-            console.print()
-        elif not self.quiet:
-            print(f"\n{'='*60}")
-            print(f"Inode Analyzer - {path}")
-            print(f"{'='*60}")
-            print(f"Mode: {'Deep' if deep_scan else 'Quick'}")
-            if find_duplicates:
-                print(f"Duplicate Detection: Enabled")
-            if max_depth:
-                print(f"Max Depth: {max_depth}")
-            print()
-        
-        if deep_scan:
-            self._deep_scan_analysis(path, sample_size, find_duplicates, age_days, max_depth)
-        else:
-            self._quick_scan_analysis(path, sample_size, max_depth)
-        
-        if find_duplicates and not deep_scan:
-            self.find_duplicate_files(path)
-        
-        if save_state:
-            self.save_checkpoint(save_state)
-        
-        elapsed_time = time.time() - self.start_time
-        self.print_report(elapsed_time)
-        
-        if export_json:
-            self.export_json(export_json)
-        
-        if generate_plot:
-            self.generate_visualization(generate_plot)
-
-    def _quick_scan_analysis(self, path, sample_size, max_depth=None):
-        try:
-            if RICH_AVAILABLE and not self.quiet:
-                console.print("[cyan]Scanning filesystem...[/cyan]")
-            
-            files_count = 0
-            dirs_count = 0
-            symlinks_count = 0
-            sockets_count = 0
-            fifos_count = 0
-            devices_count = 0
-            
-            base_depth = len(path.parts)
-            
-            for root, dirs, files in os.walk(path):
-                if self.interrupted:
-                    break
-                
-                current_depth = len(Path(root).parts) - base_depth
-                if max_depth and current_depth >= max_depth:
-                    dirs.clear()
-                
-                dirs_count += len(dirs)
-                files_count += len(files)
-                
-                for file in files:
-                    filepath = os.path.join(root, file)
-                    
-                    if self._should_exclude(Path(filepath)):
-                        continue
-                    
-                    try:
-                        stat_info = os.lstat(filepath)
-                        mode = stat_info.st_mode
-                        
-                        if stat.S_ISLNK(mode):
-                            symlinks_count += 1
-                        elif stat.S_ISSOCK(mode):
-                            sockets_count += 1
-                        elif stat.S_ISFIFO(mode):
-                            fifos_count += 1
-                        elif stat.S_ISBLK(mode) or stat.S_ISCHR(mode):
-                            devices_count += 1
-                        
-                        if stat.S_ISREG(mode):
-                            size = stat_info.st_size
-                            self.total_size += size
-                            
-                            if '.' in file:
-                                ext = file.rsplit('.', 1)[-1].lower()
-                                self.stats['extensions'][ext] += 1
-                            
-                            owner = self._get_owner(stat_info.st_uid)
-                            group = self._get_group(stat_info.st_gid)
-                            
-                            with self.lock:
-                                self.stats['owners'][owner] += 1
-                                self.stats['groups'][group] += 1
-                                
-                                perms = oct(mode)[-4:]
-                                self.stats['permissions'][perms] += 1
-                                
-                                size_category = self._categorize_size(size)
-                                self.stats['size_distribution'][size_category] += 1
-                                
-                                if size == 0:
-                                    self.stats['empty_files'] += 1
-                                
-                                mtime = datetime.fromtimestamp(stat_info.st_mtime)
-                                age_category = self._categorize_age(mtime)
-                                self.stats['age_distribution'][age_category] += 1
-                            
-                            metadata = FileMetadata(
-                                path=filepath,
-                                size=size,
-                                mtime=mtime,
-                                atime=datetime.fromtimestamp(stat_info.st_atime),
-                                ctime=datetime.fromtimestamp(stat_info.st_ctime),
-                                owner=owner,
-                                group=group,
-                                permissions=perms,
-                                extension=ext
-                            )
-                            
-                            self.file_metadata[filepath] = metadata
-                            
-                            with self.lock:
-                                heapq.heappush(self.largest_files_heap, (size, filepath, mtime.isoformat(), owner, group, perms))
-                                if len(self.largest_files_heap) > sample_size * 2:
-                                    heapq.heappop(self.largest_files_heap)
-                                
-                                heapq.heappush(self.oldest_files_heap, (mtime.timestamp(), filepath, size, owner, group, perms))
-                                if len(self.oldest_files_heap) > sample_size * 2:
-                                    heapq.heappop(self.oldest_files_heap)
-                                
-                                heapq.heappush(self.newest_files_heap, (-mtime.timestamp(), filepath, size, owner, group, perms))
-                                if len(self.newest_files_heap) > sample_size * 2:
-                                    heapq.heappop(self.newest_files_heap)
-                                
-                    except OSError:
-                        with self.lock:
-                            self.stats['permission_denied'] += 1
-                        continue
-                
-                for dirname in dirs:
-                    dirpath = os.path.join(root, dirname)
-                    try:
-                        if not os.listdir(dirpath):
-                            with self.lock:
-                                self.stats['empty_dirs'] += 1
-                    except OSError:
-                        pass
-            
-            with self.lock:
-                self.stats['total_files'] = files_count
-                self.stats['total_dirs'] = dirs_count
-                self.stats['total_symlinks'] = symlinks_count
-                self.stats['total_sockets'] = sockets_count
-                self.stats['total_fifos'] = fifos_count
-                self.stats['total_devices'] = devices_count
-                
-                largest_list = sorted(self.largest_files_heap, key=lambda x: x[0], reverse=True)
-                self.stats['largest_files'] = largest_list[:sample_size]
-                
-                oldest_list = sorted(self.oldest_files_heap, key=lambda x: x[0])
-                self.stats['oldest_files'] = [(item[2], item[1], datetime.fromtimestamp(item[0]).isoformat(), item[3], item[4], item[5]) 
-                                             for item in oldest_list[:sample_size]]
-                
-                newest_list = sorted(self.newest_files_heap, key=lambda x: x[0])
-                self.stats['newest_files'] = [(item[2], item[1], datetime.fromtimestamp(-item[0]).isoformat(), item[3], item[4], item[5]) 
-                                             for item in newest_list[:sample_size]]
-            
-            self._analyze_largest_directories(path, sample_size)
-            
-        except Exception as e:
-            if RICH_AVAILABLE and not self.quiet:
-                console.print(f"[yellow]Scan failed: {e}, using fallback...[/yellow]")
-            elif not self.quiet:
-                print(f"Scan failed: {e}, using fallback...")
-            self._fallback_analysis(path, sample_size)
-
-    def _deep_scan_analysis(self, path, sample_size, find_duplicates, age_days=None, max_depth=None):
-        if RICH_AVAILABLE and not self.quiet:
-            console.print("[bold blue]Deep Analysis[/bold blue]")
-            console.print()
-        elif not self.quiet:
-            print("\nDeep scan analysis...\n")
-        
-        total_items = 0
-        base_depth = len(path.parts)
-        
-        try:
-            for root, dirs, files in os.walk(path):
-                if self.interrupted:
-                    break
-                
-                current_depth = len(Path(root).parts) - base_depth
-                if max_depth and current_depth >= max_depth:
-                    dirs.clear()
-                
-                if not self._should_exclude(Path(root)):
-                    total_items += 1
-                
-                for d in dirs:
-                    dir_path = Path(root) / d
-                    if not self._should_exclude(dir_path):
-                        total_items += 1
-                
-                for f in files:
-                    file_path = Path(root) / f
-                    if not self._should_exclude(file_path):
-                        total_items += 1
-        except Exception as e:
-            if RICH_AVAILABLE and not self.quiet:
-                console.print(f"[red]Error during walk: {e}[/red]")
-            elif not self.quiet:
-                print(f"Error during walk: {e}")
-            return
-        
-        tracker = ProgressTracker(total_items, "Analyzing items")
-        
-        if RICH_AVAILABLE and not self.quiet:
-            with Progress(
-                SpinnerColumn(),
-                TextColumn("[progress.description]{task.description}"),
-                BarColumn(bar_width=40),
-                TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
-                TimeElapsedColumn(),
-                console=console
-            ) as progress:
-                task = progress.add_task("[cyan]Processing...", total=total_items)
-                
-                with ThreadPoolExecutor(max_workers=self.threads) as executor:
-                    futures = []
-                    for root, dirs, files in os.walk(path):
-                        if self.interrupted:
-                            break
-                        
-                        current_depth = len(Path(root).parts) - base_depth
-                        if max_depth and current_depth >= max_depth:
-                            dirs.clear()
-                        
-                        if not self._should_exclude(Path(root)):
-                            if len(self.processed_paths) < self.processed_paths_limit and str(root) not in self.processed_paths:
-                                self.processed_paths.add(str(root))
-                                futures.append(executor.submit(self._analyze_item_deep, Path(root), age_days))
-                        
-                        for d in dirs:
-                            dir_path = Path(root) / d
-                            if not self._should_exclude(dir_path):
-                                if len(self.processed_paths) < self.processed_paths_limit and str(dir_path) not in self.processed_paths:
-                                    self.processed_paths.add(str(dir_path))
-                                    futures.append(executor.submit(self._analyze_item_deep, dir_path, age_days))
-                        
-                        for f in files:
-                            file_path = Path(root) / f
-                            if not self._should_exclude(file_path):
-                                if len(self.processed_paths) < self.processed_paths_limit and str(file_path) not in self.processed_paths:
-                                    self.processed_paths.add(str(file_path))
-                                    futures.append(executor.submit(self._analyze_item_deep, file_path, age_days))
-                    
-                    for future in as_completed(futures):
-                        if self.interrupted:
-                            executor.shutdown(wait=False)
-                            break
-                        future.result()
-                        tracker.update(1)
-                        progress.update(task, advance=1)
-        else:
-            if not self.quiet:
-                print(f"  Scanning {self.get_human_readable(total_items, False)} items...")
-            with ThreadPoolExecutor(max_workers=self.threads) as executor:
-                futures = []
-                for root, dirs, files in os.walk(path):
-                    if self.interrupted:
-                        break
-                    
-                    current_depth = len(Path(root).parts) - base_depth
-                    if max_depth and current_depth >= max_depth:
-                        dirs.clear()
-                    
-                    if not self._should_exclude(Path(root)):
-                        if len(self.processed_paths) < self.processed_paths_limit and str(root) not in self.processed_paths:
-                            self.processed_paths.add(str(root))
-                            futures.append(executor.submit(self._analyze_item_deep, Path(root), age_days))
-                    
-                    for d in dirs:
-                        dir_path = Path(root) / d
-                        if not self._should_exclude(dir_path):
-                            if len(self.processed_paths) < self.processed_paths_limit and str(dir_path) not in self.processed_paths:
-                                self.processed_paths.add(str(dir_path))
-                                futures.append(executor.submit(self._analyze_item_deep, dir_path, age_days))
-                    
-                    for f in files:
-                        file_path = Path(root) / f
-                        if not self._should_exclude(file_path):
-                            if len(self.processed_paths) < self.processed_paths_limit and str(file_path) not in self.processed_paths:
-                                self.processed_paths.add(str(file_path))
-                                futures.append(executor.submit(self._analyze_item_deep, file_path, age_days))
-                
-                for i, future in enumerate(as_completed(futures)):
-                    if self.interrupted:
-                        executor.shutdown(wait=False)
-                        break
-                    future.result()
-                    if not self.quiet and i % 100 == 0 and total_items > 0:
-                        progress = (i + 1) / total_items * 100
-                        print(f"\r  Progress: {progress:.1f}% ({i+1:,}/{total_items:,})", end='', flush=True)
-            
-            if not self.quiet and not self.interrupted:
-                print(f"\r  Progress: 100% ({total_items:,}/{total_items:,})")
-        
-        if self.interrupted and not self.quiet:
-            if RICH_AVAILABLE:
-                console.print("[yellow]Scan interrupted - partial results[/yellow]")
-            else:
-                print("\nScan interrupted - partial results")
-        
-        with self.lock:
-            largest_list = sorted(self.largest_files_heap, key=lambda x: x[0], reverse=True)
-            self.stats['largest_files'] = largest_list[:sample_size]
-            
-            oldest_list = sorted(self.oldest_files_heap, key=lambda x: x[0])
-            self.stats['oldest_files'] = [(item[2], item[1], datetime.fromtimestamp(item[0]).isoformat(), item[3], item[4], item[5]) 
-                                         for item in oldest_list[:sample_size]]
-            
-            newest_list = sorted(self.newest_files_heap, key=lambda x: x[0])
-            self.stats['newest_files'] = [(item[2], item[1], datetime.fromtimestamp(-item[0]).isoformat(), item[3], item[4], item[5]) 
-                                         for item in newest_list[:sample_size]]
-        
-        self._analyze_largest_directories(path, sample_size, deep=True)
-        
-        if find_duplicates and not self.interrupted:
-            self.find_duplicate_files(path)
-
-    def _analyze_item_deep(self, item: Path, age_days=None):
-        try:
-            if self._should_exclude(item):
-                return
-            
-            stat_info = item.stat() if self.follow_symlinks else item.lstat()
-            mode = stat_info.st_mode
-            
-            if stat.S_ISREG(mode):
-                size = stat_info.st_size
-                
-                if age_days:
-                    mtime = datetime.fromtimestamp(stat_info.st_mtime)
-                    age = datetime.now() - mtime
-                    if age.days > age_days:
-                        return
-                
-                ext = ''
-                if item.name and '.' in item.name:
-                    ext = item.name.rsplit('.', 1)[-1].lower()
-                
-                owner = self._get_owner(stat_info.st_uid)
-                group = self._get_group(stat_info.st_gid)
-                perms = oct(mode)[-4:]
-                mtime = datetime.fromtimestamp(stat_info.st_mtime)
-                atime = datetime.fromtimestamp(stat_info.st_atime)
-                ctime = datetime.fromtimestamp(stat_info.st_ctime)
-                size_category = self._categorize_size(size)
-                age_category = self._categorize_age(mtime)
-                
-                with self.lock:
-                    self.stats['total_files'] += 1
-                    self.stats['file_types']['regular'] += 1
-                    self.total_size += size
-                    
-                    if ext:
-                        self.stats['extensions'][ext] += 1
-                    
-                    self.stats['permissions'][perms] += 1
-                    self.stats['owners'][owner] += 1
-                    self.stats['groups'][group] += 1
-                    
-                    self.stats['size_distribution'][size_category] += 1
-                    
-                    if size == 0:
-                        self.stats['empty_files'] += 1
-                    
-                    self.stats['age_distribution'][age_category] += 1
-                    
-                    metadata = FileMetadata(
-                        path=str(item),
-                        size=size,
-                        mtime=mtime,
-                        atime=atime,
-                        ctime=ctime,
-                        owner=owner,
-                        group=group,
-                        permissions=perms,
-                        extension=ext
-                    )
-                    
-                    self.file_metadata[str(item)] = metadata
-                    
-                    heapq.heappush(self.largest_files_heap, (size, str(item), mtime.isoformat(), owner, group, perms))
-                    if len(self.largest_files_heap) > 1000:
-                        heapq.heappop(self.largest_files_heap)
-                    
-                    heapq.heappush(self.oldest_files_heap, (mtime.timestamp(), str(item), size, owner, group, perms))
-                    if len(self.oldest_files_heap) > 1000:
-                        heapq.heappop(self.oldest_files_heap)
-                    
-                    heapq.heappush(self.newest_files_heap, (-mtime.timestamp(), str(item), size, owner, group, perms))
-                    if len(self.newest_files_heap) > 1000:
-                        heapq.heappop(self.newest_files_heap)
-            
-            elif stat.S_ISDIR(mode):
-                with self.lock:
-                    self.stats['total_dirs'] += 1
-                    self.stats['file_types']['directory'] += 1
-                    
-                    try:
-                        if item.is_dir() and not any(item.iterdir()):
-                            self.stats['empty_dirs'] += 1
-                    except (PermissionError, OSError):
-                        self.stats['permission_denied'] += 1
-            
-            elif stat.S_ISLNK(mode):
-                with self.lock:
-                    self.stats['total_symlinks'] += 1
-                    self.stats['file_types']['symlink'] += 1
-                    
-                    try:
-                        if not item.exists():
-                            self.stats['broken_symlinks'] += 1
-                    except OSError:
-                        self.stats['broken_symlinks'] += 1
-            
-            elif stat.S_ISSOCK(mode):
-                with self.lock:
-                    self.stats['total_sockets'] += 1
-                    self.stats['file_types']['socket'] += 1
-            
-            elif stat.S_ISFIFO(mode):
-                with self.lock:
-                    self.stats['total_fifos'] += 1
-                    self.stats['file_types']['fifo'] += 1
-            
-            elif stat.S_ISBLK(mode) or stat.S_ISCHR(mode):
-                with self.lock:
-                    self.stats['total_devices'] += 1
-                    self.stats['file_types']['device'] += 1
-                    
-        except PermissionError:
-            with self.lock:
-                self.stats['permission_denied'] += 1
-                if RICH_AVAILABLE and not self.quiet:
-                    console.print(f"[dim]Permission denied: {item}[/dim]")
-        except OSError:
-            with self.lock:
-                self.stats['permission_denied'] += 1
-        except Exception:
-            pass
-
-    def _analyze_largest_directories(self, path, sample_size, deep=False):
-        try:
-            dir_stats = {}
-            
-            for filepath, metadata in self.file_metadata.items():
-                dir_path = os.path.dirname(filepath)
-                if dir_path not in dir_stats:
-                    dir_stats[dir_path] = {'size': 0, 'count': 0, 'largest': 0, 'largest_file': ''}
-                
-                dir_stats[dir_path]['size'] += metadata.size
-                dir_stats[dir_path]['count'] += 1
-                
-                if metadata.size > dir_stats[dir_path]['largest']:
-                    dir_stats[dir_path]['largest'] = metadata.size
-                    dir_stats[dir_path]['largest_file'] = os.path.basename(filepath)
-            
-            dir_list = []
-            for dir_path, stats in dir_stats.items():
-                avg_size = stats['size'] / stats['count'] if stats['count'] > 0 else 0
-                dir_list.append(DirectoryStats(
-                    path=dir_path,
-                    size=stats['size'],
-                    file_count=stats['count'],
-                    avg_file_size=avg_size,
-                    largest_file=stats['largest_file'],
-                    largest_file_size=stats['largest']
-                ))
-            
-            dir_list.sort(key=lambda x: x.size, reverse=True)
-            self.stats['largest_dirs'] = [
-                (d.size, d.file_count, d.path, d.avg_file_size, d.largest_file, d.largest_file_size) 
-                for d in dir_list[:sample_size]
-            ]
-            
-        except Exception as e:
+def inspect(path, depth, ancestors, follow):
+    try:
+        s = os.lstat(path)
+        target = None
+        broken = False
+        if stat.S_ISLNK(s.st_mode):
             try:
-                result = subprocess.run(
-                    ['du', '-b', '--max-depth=1', str(path)],
-                    capture_output=True, text=True,
-                    timeout=30
-                )
-                
-                dirs = []
-                for line in result.stdout.splitlines():
-                    if line:
-                        try:
-                            size, dirpath = line.split('\t', 1)
-                            if dirpath != str(path):
-                                dirs.append((int(size), dirpath))
-                        except (ValueError, IndexError):
-                            continue
-                
-                dirs.sort(key=lambda x: x[0], reverse=True)
-                self.stats['largest_dirs'] = [
-                    (size, 0, dirpath, 0, '', 0) for size, dirpath in dirs[:sample_size]
-                ]
-            except subprocess.TimeoutExpired:
+                target = os.stat(path)
+            except FileNotFoundError:
+                broken = True
+            except OSError:
                 pass
-            except (subprocess.SubprocessError, FileNotFoundError):
-                pass
+        return (
+            path,
+            depth,
+            ancestors,
+            s,
+            target if follow else None,
+            broken,
+            None,
+        )
+    except OSError as e:
+        return (
+            path,
+            depth,
+            ancestors,
+            None,
+            None,
+            False,
+            e,
+        )
 
-    def find_duplicate_files(self, path):
-        if RICH_AVAILABLE and not self.quiet:
-            console.print("[bold blue]Duplicate file detection...[/bold blue]")
-        elif not self.quiet:
-            print("  Duplicate file detection...")
-        
-        size_dict = defaultdict(list)
-        file_count = 0
-        BATCH_SIZE = 10000
-        batch_count = 0
-        
-        for root, dirs, files in os.walk(path):
-            if self.interrupted:
-                break
-            
-            for file in files:
-                filepath = os.path.join(root, file)
-                
-                if self._should_exclude(Path(filepath)):
-                    continue
-                
-                try:
-                    if os.path.isfile(filepath):
-                        size = os.path.getsize(filepath)
-                        if size > 0:
-                            size_dict[size].append(filepath)
-                            file_count += 1
-                            
-                            if len(size_dict) > BATCH_SIZE:
-                                self._process_duplicate_batch(size_dict)
-                                batch_count += 1
-                                if not self.quiet and batch_count % 10 == 0:
-                                    print(f"\r    Processed {batch_count * BATCH_SIZE} files...", end='', flush=True)
-                except OSError:
-                    continue
-        
-        if size_dict and not self.interrupted:
-            self._process_duplicate_batch(size_dict)
-        
-        if self.interrupted:
-            return
-        
-        total_candidates = len([1 for paths in size_dict.values() if len(paths) > 1])
-        
-        if RICH_AVAILABLE and not self.quiet:
-            console.print(f"  Files: {self.get_human_readable(file_count, False)} | Candidates: {self.get_human_readable(total_candidates, False)}")
-            console.print("[bold blue]Computing checksums...[/bold blue]")
-            
-            with Progress(
-                BarColumn(bar_width=40),
-                TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
-                TimeElapsedColumn(),
-                console=console
-            ) as progress:
-                task = progress.add_task("[cyan]Hashing...", total=total_candidates)
-                
-                for size, filepaths in size_dict.items():
-                    if len(filepaths) > 1:
-                        checksum_dict = defaultdict(list)
-                        
-                        for filepath in filepaths:
-                            try:
-                                checksum = self._calculate_hash_fast(filepath)
-                                if checksum:
-                                    checksum_dict[checksum].append(filepath)
-                            except (OSError, IOError):
-                                continue
-                        
-                        for checksum, duplicate_files in checksum_dict.items():
-                            if len(duplicate_files) > 1:
-                                total_size = size * len(duplicate_files)
-                                wasted_space = size * (len(duplicate_files) - 1)
-                                self.stats['duplicates'].append({
-                                    'size': size,
-                                    'checksum': checksum,
-                                    'files': duplicate_files,
-                                    'total_size': total_size,
-                                    'wasted_space': wasted_space,
-                                    'count': len(duplicate_files)
-                                })
-                        
-                        progress.update(task, advance=1)
-        elif not self.quiet:
-            print(f"    Files: {self.get_human_readable(file_count, False)} | Candidates: {self.get_human_readable(total_candidates, False)}")
-            print("    Computing checksums...")
-            
-            processed = 0
-            for size, filepaths in size_dict.items():
-                if len(filepaths) > 1:
-                    checksum_dict = defaultdict(list)
-                    
-                    for filepath in filepaths:
-                        try:
-                            checksum = self._calculate_hash_fast(filepath)
-                            if checksum:
-                                checksum_dict[checksum].append(filepath)
-                        except (OSError, IOError):
-                            continue
-                    
-                    for checksum, duplicate_files in checksum_dict.items():
-                        if len(duplicate_files) > 1:
-                            total_size = size * len(duplicate_files)
-                            wasted_space = size * (len(duplicate_files) - 1)
-                            self.stats['duplicates'].append({
-                                'size': size,
-                                'checksum': checksum,
-                                'files': duplicate_files,
-                                'total_size': total_size,
-                                'wasted_space': wasted_space,
-                                'count': len(duplicate_files)
-                            })
-                    
-                    processed += 1
-                    if processed % 10 == 0:
-                        print(f"\r      Progress: {processed}/{total_candidates}", end='', flush=True)
-            
-            print(f"\r      Progress: {total_candidates}/{total_candidates}")
-        
-        self.stats['duplicates'].sort(key=lambda x: x['wasted_space'], reverse=True)
-        
-        total_wasted = sum(d['wasted_space'] for d in self.stats['duplicates'])
-        if not self.quiet:
-            if RICH_AVAILABLE:
-                console.print(f"  Duplicate sets: {self.get_human_readable(len(self.stats['duplicates']), False)} | Wasted: {self.get_human_readable(total_wasted)}")
-            else:
-                print(f"    Duplicate sets: {self.get_human_readable(len(self.stats['duplicates']), False)} | Wasted: {self.get_human_readable(total_wasted)}")
-    
-    def _process_duplicate_batch(self, size_dict):
-        if not size_dict:
-            return
-        
-        for size, filepaths in list(size_dict.items()):
-            if len(filepaths) > 1:
-                checksum_dict = defaultdict(list)
-                
-                for filepath in filepaths:
-                    try:
-                        checksum = self._calculate_hash_fast(filepath)
-                        if checksum:
-                            checksum_dict[checksum].append(filepath)
-                    except (OSError, IOError):
-                        continue
-                
-                for checksum, duplicate_files in checksum_dict.items():
-                    if len(duplicate_files) > 1:
-                        total_size = size * len(duplicate_files)
-                        wasted_space = size * (len(duplicate_files) - 1)
-                        
-                        with self.lock:
-                            self.stats['duplicates'].append({
-                                'size': size,
-                                'checksum': checksum,
-                                'files': duplicate_files,
-                                'total_size': total_size,
-                                'wasted_space': wasted_space,
-                                'count': len(duplicate_files)
-                            })
-                
-                size_dict.pop(size)
+def digest(record):
+    path, expected = (record['path'], record['fingerprint'])
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, 'rb') as f:
+            before = os.fstat(f.fileno())
+            if not stat.S_ISREG(before.st_mode) or list(fingerprint(before)) != expected:
+                return None
+            h = hashlib.sha256()
+            while not STOP.is_set():
+                chunk = f.read(1024 * 1024)
+                if not chunk:
+                    return h.hexdigest() if fingerprint(os.fstat(f.fileno())) == fingerprint(before) else None
+                h.update(chunk)
+    except OSError:
+        return None
 
-    def _calculate_hash_fast(self, filepath, buffer_size=65536):
-        if HASH_FAST_AVAILABLE:
-            hasher = xxhash.xxh64()
-        else:
-            hasher = hashlib.md5()
-        
+def atomic_json(path, data):
+    path = os.path.abspath(path)
+    fd, tmp = tempfile.mkstemp(prefix='.inode-', dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, 'w') as f:
+            json.dump(
+                data,
+                f,
+                indent=2,
+                ensure_ascii=True,
+            )
+            f.write('\n')
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+class Analyzer:
+
+    def __init__(self, args):
+        self.a = args
+        self.root = os.path.abspath(args.path)
+        self.root_dev = os.lstat(self.root).st_dev
+        self.now = time.time()
+        self.monotonic_start = time.monotonic()
+        self.counts = collections.Counter()
+        self.distributions = {k: collections.Counter() for k in (
+            'extensions',
+            'owners',
+            'groups',
+            'permissions',
+            'age',
+            'size',
+            'security',
+            'errors',
+        )}
+        self.seen = set()
+        self.visited_dirs = set()
+        self.links = {}
+        self.candidates = collections.defaultdict(list)
+        self.dirs = collections.defaultdict(lambda: [0, 0])
+        self.mounts = {}
+        self.heaps = collections.defaultdict(list)
+        self.logical = self.allocated = self.path_bytes = 0
+        self.duplicates = []
+        self.errors = []
+        self.users = {}
+        self.groups = {}
+        self.serial = 0
+        self.skipped = 0
+        self.inventory = {}
+        self.device_counts = collections.Counter()
+        self.device_bytes = collections.Counter()
+        self.uid_counts = collections.Counter()
+        self.gid_counts = collections.Counter()
+
+    def excluded(self, path):
+        return any((fnmatch.fnmatch(path, p) or fnmatch.fnmatch(os.path.basename(path), p) for p in self.a.exclude))
+
+    def error(self, path, exc):
+        key = str(getattr(
+            exc,
+            'errno',
+            None,
+        ))
+        self.distributions['errors'][key] += 1
+        if len(self.errors) < self.a.samples:
+            self.errors.append({
+                'path': path,
+                'error': str(exc),
+            })
+
+    def top(self, name, score, record):
+        self.serial += 1
+        heap = self.heaps[name]
+        heapq.heappush(heap, (score, self.serial, record))
+        if len(heap) > self.a.samples:
+            heapq.heappop(heap)
+
+    def owner(self, value, group=False):
+        cache = self.groups if group else self.users
+        if value not in cache:
+            try:
+                cache[value] = grp.getgrgid(value).gr_name if group else pwd.getpwuid(value).pw_name
+            except (KeyError, OSError):
+                cache[value] = str(value)
+        return cache[value]
+
+    def capacity(self, path, dev):
+        if dev in self.mounts:
+            return
         try:
-            with open(filepath, 'rb') as f:
-                buffer = f.read(buffer_size)
-                while buffer:
-                    hasher.update(buffer)
-                    buffer = f.read(buffer_size)
-            return hasher.hexdigest()
-        except Exception:
+            v = os.statvfs(path)
+            self.mounts[dev] = {
+                'path': path,
+                'device': dev,
+                'inodes': v.f_files,
+                'free_inodes': v.f_ffree,
+                'available_inodes': v.f_favail,
+                'inode_percent': round(100 * (v.f_files - v.f_ffree) / v.f_files, 2) if v.f_files else None,
+                'bytes': v.f_blocks * v.f_frsize,
+                'available_bytes': v.f_bavail * v.f_frsize,
+            }
+        except OSError as e:
+            self.error(path, e)
+
+    def consume(self, result):
+        path, depth, ancestors, s, target, broken, error = result
+        if error:
+            self.error(path, error)
             return None
+        if self.a.one_filesystem and s.st_dev != self.root_dev:
+            self.skipped += 1
+            return None
+        kind = KINDS.get(stat.S_IFMT(s.st_mode), 'other')
+        if kind == 'regular' and self.a.age is not None and (self.now - s.st_mtime > self.a.age * 86400):
+            return None
+        self.counts[kind] += 1
+        self.counts['observed_paths'] += 1
+        if self.a.inventory:
+            self.inventory[path] = {
+                'device': s.st_dev,
+                'inode': s.st_ino,
+                'kind': kind,
+                'size': s.st_size,
+                'allocated': s.st_blocks * 512,
+                'mode': stat.S_IMODE(s.st_mode),
+                'uid': s.st_uid,
+                'gid': s.st_gid,
+                'mtime_ns': s.st_mtime_ns,
+                'ctime_ns': s.st_ctime_ns,
+                'nlink': s.st_nlink,
+                'atime_ns': s.st_atime_ns,
+            }
+        key = identity(s)
+        fresh = key not in self.seen
+        self.seen.add(key)
+        if kind != 'symlink':
+            self.capacity(path, s.st_dev)
+        if broken:
+            self.counts['broken_symlinks'] += 1
+        if kind == 'regular':
+            self.path_bytes += s.st_size
+            for parent in ancestors:
+                self.dirs[parent][0] += s.st_size
+                self.dirs[parent][1] += 1
+            if s.st_nlink > 1:
+                link = self.links.setdefault(key, {
+                    'device': s.st_dev,
+                    'inode': s.st_ino,
+                    'nlink': s.st_nlink,
+                    'observed': 0,
+                    'paths': [],
+                })
+                link['observed'] += 1
+                if len(link['paths']) < self.a.samples:
+                    link['paths'].append(path)
+            if fresh:
+                self.regular(path, s)
+        if fresh:
+            self.device_counts[s.st_dev] += 1
+            self.device_bytes[s.st_dev] += s.st_blocks * 512
+            self.uid_counts[s.st_uid] += 1
+            self.gid_counts[s.st_gid] += 1
+            self.logical += s.st_size
+            self.allocated += s.st_blocks * 512
+            if kind != 'symlink':
+                flags = []
+                if s.st_mode & stat.S_ISUID:
+                    flags.append('suid')
+                if s.st_mode & stat.S_ISGID:
+                    flags.append('sgid')
+                if s.st_mode & stat.S_IWOTH:
+                    flags.append('world_writable')
+                for flag in flags:
+                    self.distributions['security'][flag] += 1
+                    self.top(
+                        'security_' + flag,
+                        s.st_size,
+                        {
+                            'path': path,
+                            'mode': oct(stat.S_IMODE(s.st_mode)),
+                        },
+                    )
+        directory = s if kind == 'directory' else target
+        if directory is not None and stat.S_ISDIR(directory.st_mode):
+            if self.a.one_filesystem and directory.st_dev != self.root_dev:
+                self.skipped += 1
+                return None
+            dkey = identity(directory)
+            if dkey in self.visited_dirs:
+                self.counts['directory_aliases'] += 1
+                return None
+            self.visited_dirs.add(dkey)
+            self.capacity(path, directory.st_dev)
+            if self.a.max_depth is None or depth < self.a.max_depth:
+                return (path, depth, ancestors)
+        return None
 
-    def _fallback_analysis(self, path, sample_size):
-        if RICH_AVAILABLE and not self.quiet:
-            console.print("[yellow]Fallback analysis...[/yellow]")
-        elif not self.quiet:
-            print("  Fallback analysis...")
-        
-        for root, dirs, files in os.walk(path):
-            if self.interrupted:
-                break
-            
-            self.stats['total_dirs'] += 1
-            self.stats['total_files'] += len(files)
-            
-            for file in files:
-                if '.' in file:
-                    ext = file.rsplit('.', 1)[-1].lower()
-                    self.stats['extensions'][ext] += 1
-                
-                filepath = os.path.join(root, file)
-                
-                if self._should_exclude(Path(filepath)):
-                    continue
-                
-                try:
-                    if os.path.isfile(filepath):
-                        size = os.path.getsize(filepath)
-                        self.total_size += size
-                        
-                        size_category = self._categorize_size(size)
-                        self.stats['size_distribution'][size_category] += 1
-                        
-                        if size == 0:
-                            self.stats['empty_files'] += 1
-                        
-                        mtime = os.path.getmtime(filepath)
-                        age_category = self._categorize_age(datetime.fromtimestamp(mtime))
-                        self.stats['age_distribution'][age_category] += 1
-                        
-                        with self.lock:
-                            heapq.heappush(self.largest_files_heap, (size, filepath, '', '', '', ''))
-                            if len(self.largest_files_heap) > sample_size * 2:
-                                heapq.heappop(self.largest_files_heap)
-                    
-                except OSError:
-                    self.stats['permission_denied'] += 1
-            
-            for dirname in dirs:
-                dirpath = os.path.join(root, dirname)
-                try:
-                    if not os.listdir(dirpath):
-                        self.stats['empty_dirs'] += 1
-                except OSError:
-                    pass
-        
-        largest_list = sorted(self.largest_files_heap, key=lambda x: x[0], reverse=True)
-        self.stats['largest_files'] = largest_list[:sample_size]
-
-    def print_report(self, elapsed_time):
-        if self.quiet:
-            return
-            
-        total_inodes = (self.stats['total_files'] + self.stats['total_dirs'] + 
-                       self.stats['total_symlinks'] + self.stats['total_sockets'] +
-                       self.stats['total_fifos'] + self.stats['total_devices'])
-        
-        if RICH_AVAILABLE:
-            console.rule("Inode Analysis Report")
-            
-            summary_table = Table(box=box.ROUNDED)
-            summary_table.add_column("Metric")
-            summary_table.add_column("Value", justify="right")
-            
-            summary_table.add_row("Files", self.get_human_readable(self.stats['total_files'], False))
-            summary_table.add_row("Directories", self.get_human_readable(self.stats['total_dirs'], False))
-            summary_table.add_row("Symlinks", self.get_human_readable(self.stats['total_symlinks'], False))
-            summary_table.add_row("Sockets", self.get_human_readable(self.stats['total_sockets'], False))
-            summary_table.add_row("FIFOs", self.get_human_readable(self.stats['total_fifos'], False))
-            summary_table.add_row("Devices", self.get_human_readable(self.stats['total_devices'], False))
-            summary_table.add_row("", "")
-            summary_table.add_row("Total Inodes", self.get_human_readable(total_inodes, False))
-            summary_table.add_row("Total Size", self.get_human_readable(self.total_size))
-            summary_table.add_row("Empty Files", self.get_human_readable(self.stats['empty_files'], False))
-            summary_table.add_row("Empty Directories", self.get_human_readable(self.stats['empty_dirs'], False))
-            summary_table.add_row("Broken Symlinks", self.get_human_readable(self.stats['broken_symlinks'], False))
-            summary_table.add_row("Permission Denied", self.get_human_readable(self.stats['permission_denied'], False))
-            summary_table.add_row("Scan Duration", f"{elapsed_time:.2f}s")
-            
-            console.print(Panel(summary_table, title="Summary"))
-            
-            if self.stats['duplicates']:
-                total_wasted = sum(d['wasted_space'] for d in self.stats['duplicates'])
-                total_duplicate_sets = len(self.stats['duplicates'])
-                total_duplicate_files = sum(d['count'] for d in self.stats['duplicates'])
-                
-                dup_table = Table(box=box.ROUNDED)
-                dup_table.add_column("Metric")
-                dup_table.add_column("Value", justify="right")
-                
-                dup_table.add_row("Duplicate Sets", self.get_human_readable(total_duplicate_sets, False))
-                dup_table.add_row("Duplicate Files", self.get_human_readable(total_duplicate_files, False))
-                dup_table.add_row("Wasted Space", self.get_human_readable(total_wasted))
-                
-                console.print(Panel(dup_table, title="Duplicate Files"))
-            
-            if self.stats['extensions']:
-                ext_table = Table(box=box.SIMPLE)
-                ext_table.add_column("Extension")
-                ext_table.add_column("Count", justify="right")
-                ext_table.add_column("Percentage", justify="right")
-                
-                sorted_exts = sorted(
-                    self.stats['extensions'].items(),
-                    key=lambda x: x[1],
-                    reverse=True
-                )
-                
-                for ext, count in sorted_exts:
-                    percentage = (count / max(self.stats['total_files'], 1)) * 100
-                    ext_table.add_row(f".{ext}", 
-                                    self.get_human_readable(count, False),
-                                    f"{percentage:.1f}%")
-                
-                console.print(Panel(ext_table, title="Extensions"))
-            
-            if self.stats['owners']:
-                owner_table = Table(box=box.SIMPLE)
-                owner_table.add_column("Owner")
-                owner_table.add_column("Files", justify="right")
-                owner_table.add_column("Percentage", justify="right")
-                
-                sorted_owners = sorted(
-                    self.stats['owners'].items(),
-                    key=lambda x: x[1],
-                    reverse=True
-                )
-                
-                for owner, count in sorted_owners:
-                    percentage = (count / max(self.stats['total_files'], 1)) * 100
-                    owner_table.add_row(owner[:30],
-                                      self.get_human_readable(count, False),
-                                      f"{percentage:.1f}%")
-                
-                console.print(Panel(owner_table, title="Owners"))
-            
-            if self.stats['size_distribution']:
-                size_table = Table(box=box.SIMPLE)
-                size_table.add_column("Size Range")
-                size_table.add_column("Files", justify="right")
-                size_table.add_column("Percentage", justify="right")
-                
-                sorted_sizes = sorted(
-                    self.stats['size_distribution'].items(),
-                    key=lambda x: self._size_category_order(x[0])
-                )
-                
-                for category, count in sorted_sizes:
-                    percentage = (count / max(self.stats['total_files'], 1)) * 100
-                    size_table.add_row(category,
-                                     self.get_human_readable(count, False),
-                                     f"{percentage:.1f}%")
-                
-                console.print(Panel(size_table, title="Size Distribution"))
-            
-            if self.stats['age_distribution']:
-                age_table = Table(box=box.SIMPLE)
-                age_table.add_column("Age")
-                age_table.add_column("Files", justify="right")
-                age_table.add_column("Percentage", justify="right")
-                
-                sorted_ages = sorted(
-                    self.stats['age_distribution'].items(),
-                    key=lambda x: self._age_category_order(x[0])
-                )
-                
-                for category, count in sorted_ages:
-                    percentage = (count / max(self.stats['total_files'], 1)) * 100
-                    age_table.add_row(category,
-                                    self.get_human_readable(count, False),
-                                    f"{percentage:.1f}%")
-                
-                console.print(Panel(age_table, title="Age Distribution"))
-            
-            if self.interrupted:
-                console.print("[yellow]Scan interrupted - partial results[/yellow]")
-            
-        else:
-            print("\n" + "=" * 60)
-            print("Inode Analysis Report")
-            print("=" * 60)
-            
-            print("\nSummary:")
-            print(f"  Files:               {self.get_human_readable(self.stats['total_files'], False):>18}")
-            print(f"  Directories:         {self.get_human_readable(self.stats['total_dirs'], False):>18}")
-            print(f"  Symlinks:            {self.get_human_readable(self.stats['total_symlinks'], False):>18}")
-            print(f"  Sockets:             {self.get_human_readable(self.stats['total_sockets'], False):>18}")
-            print(f"  FIFOs:               {self.get_human_readable(self.stats['total_fifos'], False):>18}")
-            print(f"  Devices:             {self.get_human_readable(self.stats['total_devices'], False):>18}")
-            print(f"  {'-' * 45}")
-            print(f"  Total Inodes:        {self.get_human_readable(total_inodes, False):>18}")
-            print(f"  Total Size:          {self.get_human_readable(self.total_size):>18}")
-            print(f"  Empty Files:         {self.get_human_readable(self.stats['empty_files'], False):>18}")
-            print(f"  Empty Directories:   {self.get_human_readable(self.stats['empty_dirs'], False):>18}")
-            print(f"  Broken Symlinks:     {self.get_human_readable(self.stats['broken_symlinks'], False):>18}")
-            print(f"  Permission Denied:   {self.get_human_readable(self.stats['permission_denied'], False):>18}")
-            print(f"  Scan Duration:       {elapsed_time:>18.2f}s")
-            
-            if self.stats['duplicates']:
-                total_wasted = sum(d['wasted_space'] for d in self.stats['duplicates'])
-                total_duplicate_sets = len(self.stats['duplicates'])
-                total_duplicate_files = sum(d['count'] for d in self.stats['duplicates'])
-                
-                print(f"\nDuplicate Files:")
-                print(f"  Duplicate sets:      {self.get_human_readable(total_duplicate_sets, False):>18}")
-                print(f"  Duplicate files:     {self.get_human_readable(total_duplicate_files, False):>18}")
-                print(f"  Wasted space:        {self.get_human_readable(total_wasted):>18}")
-            
-            if self.stats['extensions']:
-                print(f"\nExtensions:")
-                sorted_exts = sorted(
-                    self.stats['extensions'].items(),
-                    key=lambda x: x[1],
-                    reverse=True
-                )
-                
-                for ext, count in sorted_exts:
-                    percentage = (count / max(self.stats['total_files'], 1)) * 100
-                    print(f"  .{ext:<20} {self.get_human_readable(count, False):>12} ({percentage:>6.1f}%)")
-            
-            if self.stats['owners']:
-                print(f"\nOwners:")
-                sorted_owners = sorted(
-                    self.stats['owners'].items(),
-                    key=lambda x: x[1],
-                    reverse=True
-                )
-                
-                for owner, count in sorted_owners:
-                    percentage = (count / max(self.stats['total_files'], 1)) * 100
-                    print(f"  {owner:<25} {self.get_human_readable(count, False):>12} ({percentage:>6.1f}%)")
-            
-            if self.stats['size_distribution']:
-                print(f"\nSize Distribution:")
-                sorted_sizes = sorted(
-                    self.stats['size_distribution'].items(),
-                    key=lambda x: self._size_category_order(x[0])
-                )
-                
-                for category, count in sorted_sizes:
-                    percentage = (count / max(self.stats['total_files'], 1)) * 100
-                    print(f"  {category:<16} {self.get_human_readable(count, False):>12} ({percentage:>6.1f}%)")
-            
-            if self.interrupted:
-                print("\n" + "!" * 50)
-                print("  Scan interrupted - partial results")
-                print("!" * 50)
-
-    def export_json(self, output_file):
-        export_stats = self.stats.copy()
-        export_stats['extensions'] = dict(export_stats['extensions'])
-        export_stats['permissions'] = dict(export_stats['permissions'])
-        export_stats['owners'] = dict(export_stats['owners'])
-        export_stats['groups'] = dict(export_stats['groups'])
-        export_stats['age_distribution'] = dict(export_stats['age_distribution'])
-        export_stats['size_distribution'] = dict(export_stats['size_distribution'])
-        export_stats['file_types'] = dict(export_stats['file_types'])
-        export_stats['total_inodes'] = (self.stats['total_files'] + self.stats['total_dirs'] + 
-                                       self.stats['total_symlinks'] + self.stats['total_sockets'] +
-                                       self.stats['total_fifos'] + self.stats['total_devices'])
-        export_stats['total_size_human'] = self.get_human_readable(self.total_size)
-        export_stats['total_size'] = self.total_size
-        export_stats['scan_time'] = datetime.now().isoformat()
-        export_stats['interrupted'] = self.interrupted
-        export_stats['scan_duration'] = time.time() - self.start_time if self.start_time else 0
-        
-        with open(output_file, 'w') as f:
-            json.dump(export_stats, f, indent=2, default=str)
-        
-        if RICH_AVAILABLE and not self.quiet:
-            console.print(f"[green]JSON: {output_file}[/green]")
-        elif not self.quiet:
-            print(f"\nJSON: {output_file}")
-
-    def save_checkpoint(self, checkpoint_file):
-        checkpoint = {
-            'stats': dict(self.stats),
-            'total_size': self.total_size,
-            'processed_paths': list(self.processed_paths)[:10000],
-            'timestamp': datetime.now().isoformat(),
-            'interrupted': self.interrupted,
-            'largest_files_heap': self.largest_files_heap,
-            'oldest_files_heap': self.oldest_files_heap,
-            'newest_files_heap': self.newest_files_heap,
-            'file_metadata_keys': list(self.file_metadata.keys())[:10000]
+    def regular(self, path, s):
+        size = s.st_size
+        allocated = s.st_blocks * 512
+        owner, group = (self.owner(s.st_uid), self.owner(s.st_gid, True))
+        record = {
+            'path': path,
+            'size': size,
+            'allocated': allocated,
+            'mtime_ns': s.st_mtime_ns,
+            'ctime_ns': s.st_ctime_ns,
+            'atime_ns': s.st_atime_ns,
+            'device': s.st_dev,
+            'inode': s.st_ino,
+            'nlink': s.st_nlink,
+            'owner': owner,
+            'group': group,
+            'mode': oct(stat.S_IMODE(s.st_mode)),
+            'fingerprint': list(fingerprint(s)),
         }
-        
-        checkpoint['stats']['extensions'] = dict(self.stats['extensions'])
-        checkpoint['stats']['permissions'] = dict(self.stats['permissions'])
-        checkpoint['stats']['owners'] = dict(self.stats['owners'])
-        checkpoint['stats']['groups'] = dict(self.stats['groups'])
-        checkpoint['stats']['age_distribution'] = dict(self.stats['age_distribution'])
-        checkpoint['stats']['size_distribution'] = dict(self.stats['size_distribution'])
-        checkpoint['stats']['file_types'] = dict(self.stats['file_types'])
-        
-        with open(checkpoint_file, 'wb') as f:
-            pickle.dump(checkpoint, f)
-        
-        if RICH_AVAILABLE and not self.quiet:
-            console.print(f"[green]Checkpoint: {checkpoint_file}[/green]")
-        elif not self.quiet:
-            print(f"\nCheckpoint: {checkpoint_file}")
+        d = self.distributions
+        d['extensions'][Path(path).suffix.lower() or '(none)'] += 1
+        d['owners'][owner] += 1
+        d['groups'][group] += 1
+        d['permissions'][record['mode']] += 1
+        age = (self.now - s.st_mtime) / 86400
+        d['age'][next((label for limit, label in [
+            (0, 'future'),
+            (1, '<1 day'),
+            (7, '<7 days'),
+            (30, '<30 days'),
+            (365, '<365 days'),
+            (float('inf'), '>=365 days'),
+        ] if age < limit))] += 1
+        d['size'][next((label for limit, label in [
+            (1024, '<1 KiB'),
+            (1048576, '<1 MiB'),
+            (10485760, '<10 MiB'),
+            (1073741824, '<1 GiB'),
+            (float('inf'), '>=1 GiB'),
+        ] if size < limit))] += 1
+        self.counts['unique_regular'] += 1
+        if size == 0:
+            self.counts['empty_files'] += 1
+        if size > allocated:
+            self.counts['sparse_candidates'] += 1
+            self.top(
+                'sparse',
+                size - allocated,
+                record,
+            )
+        self.top(
+            'largest',
+            size,
+            record,
+        )
+        self.top(
+            'oldest',
+            -s.st_mtime_ns,
+            record,
+        )
+        self.top(
+            'newest',
+            s.st_mtime_ns,
+            record,
+        )
+        if self.a.duplicates and size:
+            self.candidates[size].append(record)
 
-    def load_checkpoint(self, checkpoint_file):
-        try:
-            with open(checkpoint_file, 'rb') as f:
-                checkpoint = pickle.load(f)
-            
-            self.stats.update(checkpoint['stats'])
-            self.total_size = checkpoint['total_size']
-            self.processed_paths = set(checkpoint['processed_paths'])
-            self.interrupted = checkpoint['interrupted']
-            
-            if 'largest_files_heap' in checkpoint:
-                self.largest_files_heap = checkpoint['largest_files_heap']
-            if 'oldest_files_heap' in checkpoint:
-                self.oldest_files_heap = checkpoint['oldest_files_heap']
-            if 'newest_files_heap' in checkpoint:
-                self.newest_files_heap = checkpoint['newest_files_heap']
-            
-            self.stats['extensions'] = defaultdict(int, checkpoint['stats'].get('extensions', {}))
-            self.stats['permissions'] = defaultdict(int, checkpoint['stats'].get('permissions', {}))
-            self.stats['owners'] = defaultdict(int, checkpoint['stats'].get('owners', {}))
-            self.stats['groups'] = defaultdict(int, checkpoint['stats'].get('groups', {}))
-            self.stats['age_distribution'] = defaultdict(int, checkpoint['stats'].get('age_distribution', {}))
-            self.stats['size_distribution'] = defaultdict(int, checkpoint['stats'].get('size_distribution', {}))
-            self.stats['file_types'] = defaultdict(int, checkpoint['stats'].get('file_types', {}))
-            
-            if RICH_AVAILABLE and not self.quiet:
-                console.print(f"[green]Loaded: {checkpoint_file}[/green]")
-                console.print(f"  Date: {checkpoint['timestamp']}")
-            elif not self.quiet:
-                print(f"\nLoaded: {checkpoint_file}")
-                print(f"  Date: {checkpoint['timestamp']}")
-                
-        except Exception as e:
-            if RICH_AVAILABLE and not self.quiet:
-                console.print(f"[red]Load failed: {e}[/red]")
-            elif not self.quiet:
-                print(f"Load failed: {e}")
+    def scan(self):
+        root = self.consume(inspect(
+            self.root,
+            0,
+            (),
+            self.a.symlinks,
+        )) if not self.excluded(self.root) else None
+        pending = collections.deque([root] if root else [])
+        workers = self.a.threads if self.a.deep else 1
+        if self.a.low_impact:
+            workers = min(workers, 2)
+        with cf.ThreadPoolExecutor(max_workers=workers) as pool:
+            while pending and (not STOP.is_set()):
+                path, depth, ancestors = pending.popleft()
+                try:
+                    with os.scandir(path) as entries:
+                        batch = []
+                        count = 0
 
-    def generate_visualization(self, output_file):
-        if not PLOT_AVAILABLE:
-            if RICH_AVAILABLE and not self.quiet:
-                console.print("[yellow]Matplotlib not available[/yellow]")
-            elif not self.quiet:
-                print("Matplotlib not available")
-            return
-        
-        try:
-            plt.style.use('seaborn-v0_8-darkgrid')
-            fig = plt.figure(figsize=(20, 12))
-            
-            gs = fig.add_gridspec(3, 3, hspace=0.3, wspace=0.3)
-            
-            ax1 = fig.add_subplot(gs[0, 0])
-            file_types = dict(self.stats['file_types'])
-            if file_types:
-                labels = list(file_types.keys())
-                sizes = list(file_types.values())
-                if sizes and sum(sizes) > 0:
-                    colors = plt.cm.Set3(np.linspace(0, 1, len(labels)))
-                    ax1.pie(sizes, labels=labels, autopct='%1.1f%%', 
-                           startangle=90, colors=colors,
-                           wedgeprops={'edgecolor': 'white', 'linewidth': 2})
-                    ax1.set_title('File Types')
-            
-            ax2 = fig.add_subplot(gs[0, 1])
-            size_dist = dict(self.stats['size_distribution'])
-            if size_dist:
-                categories = list(size_dist.keys())
-                counts = list(size_dist.values())
-                if counts and sum(counts) > 0:
-                    colors = plt.cm.viridis(np.linspace(0.2, 0.9, len(categories)))
-                    bars = ax2.barh(range(len(categories)), counts, color=colors)
-                    ax2.set_yticks(range(len(categories)))
-                    ax2.set_yticklabels(categories)
-                    ax2.set_xlabel('Files')
-                    ax2.set_title('Size Distribution')
-                    ax2.grid(axis='x', alpha=0.3, linestyle='--')
-            
-            ax3 = fig.add_subplot(gs[0, 2])
-            age_dist = dict(self.stats['age_distribution'])
-            if age_dist:
-                categories = list(age_dist.keys())
-                counts = list(age_dist.values())
-                if counts and sum(counts) > 0:
-                    colors = ['#2ecc71', '#f1c40f', '#e67e22', '#e74c3c', '#95a5a6']
-                    wedges, texts, autotexts = ax3.pie(counts, autopct='%1.1f%%', 
-                                                       startangle=90, colors=colors[:len(categories)],
-                                                       wedgeprops={'edgecolor': 'white', 'linewidth': 2})
-                    for autotext in autotexts:
-                        autotext.set_color('white')
-                    ax3.set_title('Age Distribution')
-                    ax3.legend(wedges, categories, title="Age", loc="center left", 
-                              bbox_to_anchor=(1, 0, 0.5, 1))
-            
-            ax4 = fig.add_subplot(gs[1, :2])
-            if self.stats['largest_dirs']:
-                dir_data = self.stats['largest_dirs'][:8]
-                dir_names = [os.path.basename(d[2])[:20] for d in dir_data]
-                dir_sizes = [d[0] / (1024*1024*1024) for d in dir_data]
-                if dir_sizes and any(dir_sizes):
-                    colors = plt.cm.plasma_r(np.linspace(0.2, 0.9, len(dir_names)))
-                    bars = ax4.barh(range(len(dir_names)), dir_sizes, color=colors)
-                    ax4.set_yticks(range(len(dir_names)))
-                    ax4.set_yticklabels(dir_names)
-                    ax4.set_xlabel('Size (GB)')
-                    ax4.set_title('Largest Directories')
-                    ax4.grid(axis='x', alpha=0.3, linestyle='--')
-            
-            ax5 = fig.add_subplot(gs[1, 2])
-            if self.stats['owners']:
-                owners_data = sorted(
-                    self.stats['owners'].items(),
-                    key=lambda x: x[1],
-                    reverse=True
-                )[:6]
-                if owners_data:
-                    labels = [o[0][:15] for o in owners_data]
-                    sizes = [o[1] for o in owners_data]
-                    colors = plt.cm.Pastel1(np.linspace(0, 1, len(labels)))
-                    wedges, texts, autotexts = ax5.pie(sizes, labels=labels, autopct='%1.1f%%',
-                                                       colors=colors, wedgeprops={'edgecolor': 'white', 'linewidth': 2})
-                    for autotext in autotexts:
-                        autotext.set_color('black')
-                    ax5.set_title('Owners')
-            
-            ax6 = fig.add_subplot(gs[2, :])
-            if self.stats['largest_files']:
-                file_data = self.stats['largest_files'][:10]
-                file_names = [os.path.basename(f[1])[:25] for f in file_data]
-                file_sizes = [f[0] / (1024*1024) for f in file_data]
-                if file_sizes and any(file_sizes):
-                    x_pos = np.arange(len(file_names))
-                    colors = plt.cm.coolwarm(np.linspace(0.2, 0.9, len(file_names)))
-                    bars = ax6.bar(x_pos, file_sizes, color=colors, edgecolor='white', linewidth=2)
-                    ax6.set_xticks(x_pos)
-                    ax6.set_xticklabels(file_names, rotation=45, ha='right')
-                    ax6.set_ylabel('Size (MB)')
-                    ax6.set_title('Largest Files')
-                    ax6.grid(axis='y', alpha=0.3, linestyle='--')
-            
-            total_inodes = (self.stats['total_files'] + self.stats['total_dirs'] + 
-                           self.stats['total_symlinks'] + self.stats['total_sockets'] +
-                           self.stats['total_fifos'] + self.stats['total_devices'])
-            
-            summary_text = f"Inode Analysis\n{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
-            summary_text += f"Files: {self.get_human_readable(self.stats['total_files'], False)} | "
-            summary_text += f"Size: {self.get_human_readable(self.total_size)} | "
-            summary_text += f"Inodes: {self.get_human_readable(total_inodes, False)}"
-            
-            fig.text(0.5, 0.98, summary_text, ha='center', fontsize=12, 
-                    bbox={'facecolor': '#2c3e50', 'alpha': 0.8, 'pad': 10, 'edgecolor': 'none'},
-                    color='white')
-            
-            plt.tight_layout()
-            plt.savefig(output_file, dpi=150, bbox_inches='tight')
-            
-            if RICH_AVAILABLE and not self.quiet:
-                console.print(f"[green]Plot: {output_file}[/green]")
-            elif not self.quiet:
-                print(f"\nPlot: {output_file}")
-            
-            if os.environ.get('DISPLAY') or sys.platform.startswith('darwin'):
-                plt.show()
-            else:
-                plt.close()
-                
-        except Exception as e:
-            if RICH_AVAILABLE and not self.quiet:
-                console.print(f"[red]Plot error: {e}[/red]")
-            elif not self.quiet:
-                print(f"Plot error: {e}")
+                        def flush():
+                            for result in pool.map(lambda x: inspect(
+                                x,
+                                depth + 1,
+                                (*ancestors, path),
+                                self.a.symlinks,
+                            ), batch):
+                                child = self.consume(result)
+                                if child is not None:
+                                    pending.append(child)
+                            batch.clear()
+                        for entry in entries:
+                            if STOP.is_set():
+                                break
+                            count += 1
+                            if self.excluded(entry.path):
+                                continue
+                            batch.append(entry.path)
+                            if len(batch) >= workers * 8:
+                                flush()
+                                if self.a.low_impact:
+                                    time.sleep(0.005)
+                        if batch:
+                            flush()
+                        if count == 0 and (not STOP.is_set()):
+                            self.counts['empty_dirs'] += 1
+                except OSError as e:
+                    self.error(path, e)
+        if self.a.duplicates and (not STOP.is_set()):
+            self.find_duplicates()
 
+    def find_duplicates(self):
+        for size, records in self.candidates.items():
+            if STOP.is_set():
+                break
+            if len(records) < 2:
+                continue
+            hashes = collections.defaultdict(list)
+            for record in records:
+                if STOP.is_set():
+                    break
+                h = digest(record)
+                if h:
+                    hashes[h].append(record)
+                else:
+                    self.counts['hash_skipped'] += 1
+                if self.a.low_impact:
+                    time.sleep(0.005)
+            for h, group in hashes.items():
+                if len(group) > 1:
+                    self.duplicates.append({
+                        'sha256': h,
+                        'size': size,
+                        'paths': [r['path'] for r in group],
+                        'redundant_logical_bytes': size * (len(group) - 1),
+                    })
+        self.duplicates.sort(key=lambda x: x['redundant_logical_bytes'], reverse=True)
+
+    def report(self):
+        return {
+            'schema': 3,
+            'version': VERSION,
+            'root': self.root,
+            'timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            'duration': time.monotonic() - self.monotonic_start,
+            'interrupted': STOP.is_set(),
+            'options': {k: getattr(self.a, k) for k in (
+                'age',
+                'exclude',
+                'max_depth',
+                'one_filesystem',
+                'symlinks',
+                'duplicates',
+            )},
+            'counts': dict(self.counts),
+            'unique_inodes': len(self.seen),
+            'logical_bytes': self.logical,
+            'allocated_bytes': self.allocated,
+            'regular_path_bytes': self.path_bytes,
+            'skipped_mounts': self.skipped,
+            'distributions': {k: dict(v) for k, v in self.distributions.items()},
+            'rankings': {k: [r for _, _, r in sorted(v, reverse=True)] for k, v in self.heaps.items()},
+            'directories': [{
+                'path': p,
+                'logical_path_bytes': v[0],
+                'regular_paths': v[1],
+            } for p, v in sorted(
+                self.dirs.items(),
+                key=lambda x: x[1][0],
+                reverse=True,
+            )[:self.a.samples]],
+            'hard_links': list(self.links.values()),
+            'filesystems': list(self.mounts.values()),
+            'duplicates': self.duplicates,
+            'errors': self.errors,
+            'inventory': self.inventory if self.a.inventory else None,
+            'device_counts': {str(k): v for k, v in self.device_counts.items()},
+            'device_bytes': {str(k): v for k, v in self.device_bytes.items()},
+            'uid_counts': dict(self.uid_counts),
+            'gid_counts': dict(self.gid_counts),
+        }
+
+def load(path):
+    with open(path) as f:
+        data = json.load(f)
+    if not isinstance(data, dict) or data.get('schema') != 3:
+        raise ValueError('Expected version 3 JSON snapshot')
+    return data
+
+def compare(old, new):
+    if old['root'] != new['root'] or old['options'] != new['options']:
+        raise ValueError('Snapshot roots or scan options differ')
+    return {
+        'partial': old['interrupted'] or new['interrupted'] or bool(old['distributions']['errors'] or new['distributions']['errors'] or old['counts'].get('hash_skipped') or new['counts'].get('hash_skipped')),
+        'unique_inodes': new['unique_inodes'] - old['unique_inodes'],
+        'allocated_bytes': new['allocated_bytes'] - old['allocated_bytes'],
+        'logical_bytes': new['logical_bytes'] - old['logical_bytes'],
+        'counts': {k: new['counts'].get(k, 0) - old['counts'].get(k, 0) for k in sorted(old['counts'].keys() | new['counts'].keys())},
+    }
+
+def plot(data, path):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    fig, axes = plt.subplots(
+        2,
+        2,
+        figsize=(12, 8),
+        layout='constrained',
+    )
+    for ax, key in zip(axes.flat, (
+        'size',
+        'age',
+        'extensions',
+        'owners',
+    )):
+        pairs = sorted(
+            data['distributions'][key].items(),
+            key=lambda x: x[1],
+            reverse=True,
+        )[:12]
+        ax.barh([p[0] for p in pairs][::-1], [p[1] for p in pairs][::-1])
+        ax.set_title(key.title())
+    fig.suptitle('Inode Analyzer — ' + data['root'])
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
 
 def main():
-    parser = argparse.ArgumentParser(
-        description='Inode usage analysis tool',
-        formatter_class=argparse.RawDescriptionHelpFormatter
+    p = argparse.ArgumentParser(description='Linux filesystem intelligence (GPL-3.0-only)')
+    p.add_argument(
+        'path',
+        nargs='?',
+        default='.',
     )
-    
-    parser.add_argument('path', nargs='?', default='.',
-                       help='Directory to analyze')
-    
-    parser.add_argument('--samples', type=int, default=20,
-                       help='Sample size for largest files/dirs')
-    
-    parser.add_argument('--deep', action='store_true',
-                       help='Perform deep scan')
-    
-    parser.add_argument('--duplicates', action='store_true',
-                       help='Find duplicate files')
-    
-    parser.add_argument('--threads', type=int, default=4,
-                       help='Number of threads')
-    
-    parser.add_argument('--json', metavar='FILE',
-                       help='Export to JSON')
-    
-    parser.add_argument('--plot', metavar='FILE',
-                       help='Generate visualization')
-    
-    parser.add_argument('--age', type=int, metavar='DAYS',
-                       help='Filter by age')
-    
-    parser.add_argument('--symlinks', action='store_true',
-                       help='Follow symbolic links')
-    
-    parser.add_argument('--exclude', action='append', metavar='PATTERN',
-                       help='Exclude patterns')
-    
-    parser.add_argument('--max-depth', type=int, metavar='N',
-                       help='Maximum depth')
-    
-    parser.add_argument('--save-state', metavar='FILE',
-                       help='Save checkpoint')
-    
-    parser.add_argument('--load-state', metavar='FILE',
-                       help='Load checkpoint')
-    
-    parser.add_argument('--no-rich', action='store_true',
-                       help='Disable rich output')
-    
-    parser.add_argument('--quiet', action='store_true',
-                       help='Suppress output')
-    
-    parser.add_argument('--version', action='version',
-                       version='Inode Analyzer 2.0')
-    
-    parser.add_argument('--dry-run', action='store_true',
-                       help='Show what would be scanned without actual scanning')
-    
-    args = parser.parse_args()
-    
-    if args.dry_run:
-        print(f"Dry run: Would analyze {args.path}")
-        print(f"Options: deep={args.deep}, duplicates={args.duplicates}, threads={args.threads}")
+    for flag in (
+        'deep',
+        'duplicates',
+        'symlinks',
+        'one-filesystem',
+        'low-impact',
+        'security',
+        'sparse',
+        'inode-pressure',
+        'quiet',
+        'no-rich',
+        'dry-run',
+        'inventory',
+        'compact',
+        'no-color',
+    ):
+        p.add_argument('--' + flag, action='store_true')
+    for flag, default in [
+        ('threads', 4),
+        ('samples', 20),
+        ('age', None),
+        ('max-depth', None),
+    ]:
+        p.add_argument(
+            '--' + flag,
+            type=int,
+            default=default,
+        )
+    for flag in (
+        'json',
+        'plot',
+        'save-state',
+        'load-state',
+        'compare',
+    ):
+        p.add_argument('--' + flag)
+    p.add_argument('--csv')
+    p.add_argument(
+        '--section',
+        action='append',
+        default=[],
+    )
+    p.add_argument(
+        '--exclude',
+        action='append',
+        default=[],
+    )
+    p.add_argument(
+        '--version',
+        action='version',
+        version=VERSION,
+    )
+    p.add_argument('--mount-info', action='store_true', help='Inspect Linux mount namespace')
+    p.add_argument('--xattrs', action='store_true', help='Inventory extended attribute names and SELinux labels')
+    p.add_argument('--extent-probe', action='store_true', help='Probe sparse data and hole ranges on sampled files')
+    p.add_argument('--query', help='Filter inventory paths using a glob')
+    p.add_argument('--min-size', type=int, default=0, help='Minimum bytes for inventory query')
+    p.add_argument('--inode-warning', type=float, default=80.0)
+    p.add_argument('--inode-critical', type=float, default=95.0)
+    p.add_argument('--max-probe-ranges', type=int, default=4096)
+    a = p.parse_args()
+    if not 0 <= a.inode_warning <= a.inode_critical <= 100:
+        p.error('Invalid inode pressure thresholds')
+    if a.min_size < 0 or a.max_probe_ranges < 1:
+        p.error('Invalid probe limits')
+    if a.xattrs or a.query or a.extent_probe or a.csv or a.security:
+        a.inventory = True
+    if not 1 <= a.threads <= 128 or a.samples < 1 or any((v is not None and v < 0 for v in (a.age, a.max_depth))):
+        p.error('Invalid numeric argument')
+    if a.dry_run:
+        print(json.dumps(vars(a), indent=2))
+        return 0
+    signal.signal(signal.SIGINT, lambda *_: STOP.set())
+    try:
+        if a.load_state:
+            data = load(a.load_state)
+        else:
+            analyzer = Analyzer(a)
+            analyzer.scan()
+            data = analyzer.report()
+        if not a.load_state:
+            data['forensics'] = ForensicAnalysis(data, a).run()
+        if a.compare:
+            baseline = load(a.compare)
+            data['comparison'] = compare(baseline, data)
+            data['inventory_delta'] = inventory_delta(baseline, data)
+        if a.csv:
+            export_csv(a.csv, data)
+        for output in (a.json, a.save_state):
+            if output:
+                atomic_json(output, data)
+        if not a.quiet:
+            dashboard = Dashboard(data, a)
+            dashboard.render()
+            if 'forensics' in a.section or (not a.section and not a.compact):
+                render_forensics(dashboard, data)
+        if a.plot:
+            plot(data, a.plot)
+        return 130 if data['interrupted'] else 1 if data['distributions']['errors'] or data['counts'].get('hash_skipped') else 0
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        ImportError,
+    ) as e:
+        print(f'inode-analyzer: {e}', file=sys.stderr)
+        return 2
+import csv
+import shutil
+import unicodedata
+
+def safe_text(value):
+    return ''.join((ch if unicodedata.category(ch) not in ('Cc', 'Cf', 'Cs') else repr(ch)[1:-1] for ch in str(value)))
+
+def integer(value):
+    return f'{value:,}'
+
+def timestamp(value):
+    try:
+        return datetime.datetime.fromtimestamp(value / 1000000000, datetime.timezone.utc).astimezone().isoformat(timespec='seconds')
+    except (ValueError, OverflowError, OSError):
+        return str(value)
+
+def inventory_delta(old, new):
+    before = old.get('inventory')
+    after = new.get('inventory')
+    if before is None or after is None:
+        return None
+    added = sorted(after.keys() - before.keys())
+    removed = sorted(before.keys() - after.keys())
+    changed = []
+    for path in sorted(before.keys() & after.keys()):
+        fields = {key: {
+            'before': before[path].get(key),
+            'after': after[path].get(key),
+        } for key in before[path].keys() | after[path].keys() if before[path].get(key) != after[path].get(key)}
+        if fields:
+            changed.append({
+                'path': path,
+                'fields': fields,
+            })
+    return {
+        'added': added,
+        'removed': removed,
+        'changed': changed,
+    }
+
+def export_csv(path, data):
+    inventory = data.get('inventory')
+    if inventory is None:
+        raise ValueError('CSV export requires --inventory or an inventory snapshot')
+    fields = [
+        'path',
+        'device',
+        'inode',
+        'kind',
+        'size',
+        'allocated',
+        'mode',
+        'uid',
+        'gid',
+        'mtime_ns',
+        'ctime_ns',
+        'atime_ns',
+        'nlink',
+    ]
+    destination = os.path.abspath(path)
+    fd, temporary = tempfile.mkstemp(prefix='.inode-csv-', dir=os.path.dirname(destination))
+    try:
+        with os.fdopen(
+            fd,
+            'w',
+            newline='',
+            encoding='utf-8',
+            errors='backslashreplace',
+        ) as stream:
+            writer = csv.DictWriter(stream, fieldnames=fields, extrasaction='ignore')
+            writer.writeheader()
+            for name, record in sorted(inventory.items()):
+                name = safe_text(name)
+                if name.startswith((
+                    '=',
+                    '+',
+                    '-',
+                    '@',
+                )):
+                    name = "'" + name
+                writer.writerow({
+                    'path': name,
+                    **record,
+                })
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+class Dashboard:
+
+    def __init__(self, data, args):
+        self.data = data
+        self.args = args
+        self.console = None
+        self.width = shutil.get_terminal_size((100, 24)).columns
+        if not args.no_rich:
+            try:
+                from rich.console import Console
+                self.console = Console(
+                    markup=False,
+                    highlight=False,
+                    no_color=args.no_color,
+                )
+            except ImportError:
+                pass
+
+    def table(self, title, description, headers, rows):
+        rows = [tuple(safe_text(value) for value in row) for row in rows]
+        if not rows:
+            return
+        if self.console:
+            from rich import box
+            from rich.table import Table
+            from rich.text import Text
+            table = Table(
+                box=box.SIMPLE_HEAD,
+                header_style='bold cyan',
+                border_style='bright_black',
+                padding=(0, 1),
+                expand=False,
+            )
+            for index, header in enumerate(headers):
+                table.add_column(header, overflow='fold', justify='left',
+                                 style='white' if index == 0 else 'cyan')
+            for row in rows:
+                table.add_row(*(Text(value) for value in row))
+            self.console.print(Text(title.upper(), style='bold bright_cyan'))
+            self.console.print(table)
+            if not self.args.compact:
+                self.console.print(Text(description, style='dim'))
+        else:
+            print('\n' + title.upper())
+            widths = [max(len(h), min(48, max(len(r[i]) for r in rows)))
+                      for i, h in enumerate(headers)]
+            while sum(widths) + 2 * (len(widths) - 1) > max(40, self.width):
+                index = max(range(len(widths)), key=widths.__getitem__)
+                if widths[index] <= 8:
+                    break
+                widths[index] -= 1
+            import textwrap
+            def line(values):
+                print('  '.join(v.ljust(w) for v, w in zip(values, widths)).rstrip())
+            line(headers)
+            line(['─' * w for w in widths])
+            for row in rows:
+                cells = [textwrap.wrap(v, w, replace_whitespace=False) or ['']
+                         for v, w in zip(row, widths)]
+                for i in range(max(map(len, cells))):
+                    line([c[i] if i < len(c) else '' for c in cells])
+            if not self.args.compact:
+                print(description)
+
+    def render(self):
+        sections = self.args.section
+        unknown = set(sections) - set(SECTION_METHODS)
+        if unknown:
+            raise ValueError('Unknown sections: ' + ', '.join(sorted(unknown)))
+        if not sections:
+            sections = [
+                'summary',
+                'capacity',
+                'types',
+                'security',
+                'errors',
+            ] if self.args.compact else SECTION_METHODS
+        for section in sections:
+            if section != 'forensics':
+                getattr(self, 'show_' + section)()
+
+    def show_summary(self):
+        d = self.data
+        self.table(
+            'INODE ANALYZER ' + VERSION,
+            'Observed metadata; not an atomic filesystem snapshot.',
+            ['Metric', 'Value'],
+            [
+                ('Scan root', d['root']),
+                ('Unique inodes', integer(d['unique_inodes'])),
+                ('Logical size', human(d['logical_bytes'])),
+                ('Allocated size', human(d['allocated_bytes'])),
+                ('Regular path size', human(d['regular_path_bytes'])),
+                ('Elapsed', f"{d['duration']:.2f} seconds"),
+                ('Interrupted', 'Yes' if d['interrupted'] else 'No'),
+                ('Skipped mount entries', integer(d['skipped_mounts'])),
+            ],
+        )
+
+    def show_capacity(self):
+        rows = []
+        for fs in self.data['filesystems']:
+            percent = fs['inode_percent']
+            bar = 'Unknown' if percent is None else ('━' * min(12, max(0, round(percent * 12 / 100)))).ljust(12, '·') + f' {percent:.1f}%'
+            rows.append((
+                fs['path'],
+                bar,
+                integer(fs['free_inodes']),
+                human(fs['available_bytes']),
+            ))
+        self.table(
+            'Filesystem capacity',
+            'Filesystem-wide capacity, not just the scanned subtree.',
+            [
+                'Observed at',
+                'Inode use',
+                'Free inodes',
+                'Available bytes',
+            ],
+            rows,
+        )
+
+    def show_types(self):
+        self.table(
+            'Object counts',
+            'Path counts and unique-file counters have different scopes.',
+            ['Object / counter', 'Count'],
+            [(key.replace('_', ' ').title(), integer(value)) for key, value in sorted(self.data['counts'].items())],
+        )
+
+    def distribution(self, key, title, description):
+        values = self.data['distributions'].get(key, {})
+        if key == 'errors':
+            values = {f"{ERROR_CATALOG.get(name, {}).get('symbol', name)}: {ERROR_CATALOG.get(name, {}).get('description', 'Unknown error')}": count for name, count in values.items()}
+        total = sum(values.values())
+        rows = []
+        for name, count in sorted(values.items(), key=lambda item: (-item[1], item[0]))[:self.args.samples]:
+            ratio = count / total if total else 0
+            bar = ('━' * round(ratio * 12)).ljust(12, '·')
+            rows.append((
+                name,
+                integer(count),
+                f'{ratio:.1%}',
+                bar,
+            ))
+        self.table(
+            title,
+            description,
+            [
+                'Category',
+                'Count',
+                'Share',
+                'Distribution',
+            ],
+            rows,
+        )
+
+    def ranking(self, key, title, description):
+        rows = []
+        for record in self.data['rankings'].get(key, [])[:self.args.samples]:
+            rows.append((
+                record['path'],
+                human(record['size']),
+                human(record['allocated']),
+                timestamp(record['mtime_ns']),
+                record['mode'],
+            ))
+        self.table(
+            title,
+            description,
+            [
+                'Path',
+                'Logical',
+                'Allocated',
+                'Modified',
+                'Mode',
+            ],
+            rows,
+        )
+
+    def show_security(self):
+        self.distribution(
+            'security',
+            'Permission observations',
+            'Flags are observations, not confirmed vulnerabilities; categories overlap.',
+        )
+        for key in ('suid', 'sgid', 'world_writable'):
+            self.table(
+                key.replace('_', ' ').upper(),
+                'Sample paths with this permission bit.',
+                ['Path', 'Mode'],
+                [(r['path'], r['mode']) for r in self.data['rankings'].get('security_' + key, [])[:self.args.samples]],
+            )
+
+    def show_directories(self):
+        self.table(
+            'Largest directory trees',
+            'Recursive regular path bytes; hard links may contribute multiple times.',
+            [
+                'Directory',
+                'Logical bytes',
+                'Regular paths',
+            ],
+            [(r['path'], human(r['logical_path_bytes']), integer(r['regular_paths'])) for r in self.data['directories'][:self.args.samples]],
+        )
+
+    def show_links(self):
+        self.table(
+            'Hard-link groups',
+            'Observed names versus link count reported by the filesystem.',
+            [
+                'Sample path',
+                'Device',
+                'Inode',
+                'Observed / total',
+            ],
+            [(
+                r['paths'][0],
+                r['device'],
+                r['inode'],
+                f"{r['observed']} / {r['nlink']}",
+            ) for r in self.data['hard_links'][:self.args.samples]],
+        )
+
+    def show_duplicates(self):
+        self.table(
+            'Duplicate content',
+            'Matching SHA-256 across distinct inodes; logical redundancy is not guaranteed reclaimable space.',
+            [
+                'Paths',
+                'File size',
+                'Redundant logical',
+            ],
+            [('; '.join(r['paths']), human(r['size']), human(r['redundant_logical_bytes'])) for r in self.data['duplicates'][:self.args.samples]],
+        )
+
+    def show_errors(self):
+        self.distribution(
+            'errors',
+            'Scan error codes',
+            'All recorded errors, including those outside the sample limit.',
+        )
+        self.table(
+            'Error samples',
+            'Paths that could not be inspected.',
+            ['Path', 'Error'],
+            [(r['path'], r['error']) for r in self.data['errors']],
+        )
+        if self.data['counts'].get('hash_skipped'):
+            self.table(
+                'Hash failures',
+                'Files skipped during content verification.',
+                ['Metric', 'Count'],
+                [('Skipped hashes', self.data['counts']['hash_skipped'])],
+            )
+
+    def show_comparison(self):
+        comparison = self.data.get('comparison')
+        if comparison:
+            self.table(
+                'Snapshot changes',
+                'Current report minus baseline.',
+                ['Metric', 'Delta'],
+                [(k, v) for k, v in comparison.items() if k != 'counts'] + list(comparison['counts'].items()),
+            )
+        delta = self.data.get('inventory_delta')
+        if delta is not None:
+            self.table(
+                'Path-level changes',
+                'Renames appear as removal and addition; changes are metadata comparisons.',
+                ['Change', 'Count'],
+                [(k, len(v)) for k, v in delta.items()],
+            )
+            for key in ('added', 'removed'):
+                self.table(
+                    key.title() + ' paths',
+                    'Sample of inventory changes.',
+                    ['Path'],
+                    [(p,) for p in delta[key][:self.args.samples]],
+                )
+            self.table(
+                'Modified paths',
+                'Changed metadata fields.',
+                ['Path', 'Fields'],
+                [(r['path'], ', '.join(sorted(r['fields']))) for r in delta['changed'][:self.args.samples]],
+            )
+
+    def show_devices(self):
+        counts = self.data.get('device_counts', {})
+        sizes = self.data.get('device_bytes', {})
+        self.table(
+            'Observed device usage',
+            'Unique observed inodes and allocated bytes per device.',
+            [
+                'Device',
+                'Inodes',
+                'Allocated',
+            ],
+            [(key, integer(value), human(sizes.get(key, 0))) for key, value in counts.items()],
+        )
+
+    def show_numeric_owners(self):
+        for key, title in [('uid_counts', 'Numeric user IDs'), ('gid_counts', 'Numeric group IDs')]:
+            self.table(
+                title,
+                'All unique observed inode types.',
+                ['ID', 'Inodes'],
+                [(k, integer(v)) for k, v in sorted(self.data.get(key, {}).items(), key=lambda item: -item[1])[:self.args.samples]],
+            )
+
+    def show_extensions(self):
+        self.distribution(
+            'extensions',
+            'File extensions',
+            'Unique regular files by final suffix.',
+        )
+
+    def show_owners(self):
+        self.distribution(
+            'owners',
+            'File owners',
+            'Unique regular files by resolved owner.',
+        )
+
+    def show_groups(self):
+        self.distribution(
+            'groups',
+            'File groups',
+            'Unique regular files by resolved group.',
+        )
+
+    def show_permissions(self):
+        self.distribution(
+            'permissions',
+            'Permission modes',
+            'Unique regular files by octal mode.',
+        )
+
+    def show_age(self):
+        self.distribution(
+            'age',
+            'Modification age',
+            'Age at scan start.',
+        )
+
+    def show_size(self):
+        self.distribution(
+            'size',
+            'File size distribution',
+            'Logical size of unique regular files.',
+        )
+
+    def show_largest(self):
+        self.ranking(
+            'largest',
+            'Largest files',
+            'Ranked by logical size.',
+        )
+
+    def show_oldest(self):
+        self.ranking(
+            'oldest',
+            'Oldest files',
+            'Ranked by modification timestamp.',
+        )
+
+    def show_newest(self):
+        self.ranking(
+            'newest',
+            'Newest files',
+            'Ranked by modification timestamp.',
+        )
+
+    def show_sparse(self):
+        self.ranking(
+            'sparse',
+            'Sparse candidates',
+            'Ranked by logical minus allocated bytes; compression can also explain differences.',
+        )
+
+    def show_inventory_file_types(self):
+        inventory = self.data.get('inventory')
+        if inventory is None:
+            return
+        totals = collections.defaultdict(lambda: [0, 0, 0])
+        seen = set()
+        for record in inventory.values():
+            identity = (record['device'], record['inode'])
+            if identity in seen:
+                continue
+            seen.add(identity)
+            category = record['kind']
+            totals[category][0] += 1
+            totals[category][1] += record['size']
+            totals[category][2] += record['allocated']
+        rows = []
+        for category, values in sorted(
+            totals.items(),
+            key=lambda item: (-item[1][0], item[0]),
+        )[:self.args.samples]:
+            rows.append(
+                (
+                    category,
+                    integer(values[0]),
+                    human(values[1]),
+                    human(values[2]),
+                )
+            )
+        self.table(
+            'Inventory by object type',
+            'Unique inode totals derived from the optional path inventory.',
+            ['Object type', 'Inodes', 'Logical', 'Allocated'],
+            rows,
+        )
+
+    def show_inventory_user_ids(self):
+        inventory = self.data.get('inventory')
+        if inventory is None:
+            return
+        totals = collections.defaultdict(lambda: [0, 0, 0])
+        seen = set()
+        for record in inventory.values():
+            identity = (record['device'], record['inode'])
+            if identity in seen:
+                continue
+            seen.add(identity)
+            category = record['uid']
+            totals[category][0] += 1
+            totals[category][1] += record['size']
+            totals[category][2] += record['allocated']
+        rows = []
+        for category, values in sorted(
+            totals.items(),
+            key=lambda item: (-item[1][0], item[0]),
+        )[:self.args.samples]:
+            rows.append(
+                (
+                    category,
+                    integer(values[0]),
+                    human(values[1]),
+                    human(values[2]),
+                )
+            )
+        self.table(
+            'Inventory by user id',
+            'Unique inode totals derived from the optional path inventory.',
+            ['User ID', 'Inodes', 'Logical', 'Allocated'],
+            rows,
+        )
+
+    def show_inventory_group_ids(self):
+        inventory = self.data.get('inventory')
+        if inventory is None:
+            return
+        totals = collections.defaultdict(lambda: [0, 0, 0])
+        seen = set()
+        for record in inventory.values():
+            identity = (record['device'], record['inode'])
+            if identity in seen:
+                continue
+            seen.add(identity)
+            category = record['gid']
+            totals[category][0] += 1
+            totals[category][1] += record['size']
+            totals[category][2] += record['allocated']
+        rows = []
+        for category, values in sorted(
+            totals.items(),
+            key=lambda item: (-item[1][0], item[0]),
+        )[:self.args.samples]:
+            rows.append(
+                (
+                    category,
+                    integer(values[0]),
+                    human(values[1]),
+                    human(values[2]),
+                )
+            )
+        self.table(
+            'Inventory by group id',
+            'Unique inode totals derived from the optional path inventory.',
+            ['Group ID', 'Inodes', 'Logical', 'Allocated'],
+            rows,
+        )
+
+    def show_inventory_link_counts(self):
+        inventory = self.data.get('inventory')
+        if inventory is None:
+            return
+        totals = collections.defaultdict(lambda: [0, 0, 0])
+        seen = set()
+        for record in inventory.values():
+            identity = (record['device'], record['inode'])
+            if identity in seen:
+                continue
+            seen.add(identity)
+            category = record['nlink']
+            totals[category][0] += 1
+            totals[category][1] += record['size']
+            totals[category][2] += record['allocated']
+        rows = []
+        for category, values in sorted(
+            totals.items(),
+            key=lambda item: (-item[1][0], item[0]),
+        )[:self.args.samples]:
+            rows.append(
+                (
+                    category,
+                    integer(values[0]),
+                    human(values[1]),
+                    human(values[2]),
+                )
+            )
+        self.table(
+            'Inventory by link count',
+            'Unique inode totals derived from the optional path inventory.',
+            ['Link count', 'Inodes', 'Logical', 'Allocated'],
+            rows,
+        )
+
+    def show_inventory_device_ids(self):
+        inventory = self.data.get('inventory')
+        if inventory is None:
+            return
+        totals = collections.defaultdict(lambda: [0, 0, 0])
+        seen = set()
+        for record in inventory.values():
+            identity = (record['device'], record['inode'])
+            if identity in seen:
+                continue
+            seen.add(identity)
+            category = record['device']
+            totals[category][0] += 1
+            totals[category][1] += record['size']
+            totals[category][2] += record['allocated']
+        rows = []
+        for category, values in sorted(
+            totals.items(),
+            key=lambda item: (-item[1][0], item[0]),
+        )[:self.args.samples]:
+            rows.append(
+                (
+                    category,
+                    integer(values[0]),
+                    human(values[1]),
+                    human(values[2]),
+                )
+            )
+        self.table(
+            'Inventory by device id',
+            'Unique inode totals derived from the optional path inventory.',
+            ['Device ID', 'Inodes', 'Logical', 'Allocated'],
+            rows,
+        )
+
+    def show_inventory_mode_bits(self):
+        inventory = self.data.get('inventory')
+        if inventory is None:
+            return
+        totals = collections.defaultdict(lambda: [0, 0, 0])
+        seen = set()
+        for record in inventory.values():
+            identity = (record['device'], record['inode'])
+            if identity in seen:
+                continue
+            seen.add(identity)
+            category = record['mode']
+            totals[category][0] += 1
+            totals[category][1] += record['size']
+            totals[category][2] += record['allocated']
+        rows = []
+        for category, values in sorted(
+            totals.items(),
+            key=lambda item: (-item[1][0], item[0]),
+        )[:self.args.samples]:
+            rows.append(
+                (
+                    category,
+                    integer(values[0]),
+                    human(values[1]),
+                    human(values[2]),
+                )
+            )
+        self.table(
+            'Inventory by permission mode',
+            'Unique inode totals derived from the optional path inventory.',
+            ['Permission mode', 'Inodes', 'Logical', 'Allocated'],
+            rows,
+        )
+
+    def show_inventory_executable(self):
+        inventory = self.data.get('inventory')
+        if inventory is None:
+            return
+        rows = []
+        count = 0
+        for path, record in inventory.items():
+            if not (record['kind'] == 'regular' and record['mode'] & 0o111):
+                continue
+            count += 1
+            if len(rows) >= self.args.samples:
+                continue
+            rows.append(
+                (
+                    path,
+                    record['kind'],
+                    oct(record['mode']),
+                    human(record['size']),
+                    human(record['allocated']),
+                )
+            )
+        self.table(
+            'Executable regular files',
+            f'At least one execute bit is set. Matching paths: {count:,}.',
+            ['Path', 'Type', 'Mode', 'Logical', 'Allocated'],
+            rows,
+        )
+
+    def show_inventory_unreadable(self):
+        inventory = self.data.get('inventory')
+        if inventory is None:
+            return
+        rows = []
+        count = 0
+        for path, record in inventory.items():
+            if not (record['kind'] == 'regular' and not record['mode'] & 0o444):
+                continue
+            count += 1
+            if len(rows) >= self.args.samples:
+                continue
+            rows.append(
+                (
+                    path,
+                    record['kind'],
+                    oct(record['mode']),
+                    human(record['size']),
+                    human(record['allocated']),
+                )
+            )
+        self.table(
+            'Files without read bits',
+            f'No traditional read permission bits; ACLs and privileges may differ. Matching paths: {count:,}.',
+            ['Path', 'Type', 'Mode', 'Logical', 'Allocated'],
+            rows,
+        )
+
+    def show_inventory_sticky(self):
+        inventory = self.data.get('inventory')
+        if inventory is None:
+            return
+        rows = []
+        count = 0
+        for path, record in inventory.items():
+            if not (record['kind'] == 'directory' and record['mode'] & 0o1000):
+                continue
+            count += 1
+            if len(rows) >= self.args.samples:
+                continue
+            rows.append(
+                (
+                    path,
+                    record['kind'],
+                    oct(record['mode']),
+                    human(record['size']),
+                    human(record['allocated']),
+                )
+            )
+        self.table(
+            'Sticky directories',
+            f'Sticky bit restricts removal and rename in shared directories. Matching paths: {count:,}.',
+            ['Path', 'Type', 'Mode', 'Logical', 'Allocated'],
+            rows,
+        )
+
+    def show_inventory_shared(self):
+        inventory = self.data.get('inventory')
+        if inventory is None:
+            return
+        rows = []
+        count = 0
+        for path, record in inventory.items():
+            if not (record['kind'] == 'regular' and record['nlink'] > 1):
+                continue
+            count += 1
+            if len(rows) >= self.args.samples:
+                continue
+            rows.append(
+                (
+                    path,
+                    record['kind'],
+                    oct(record['mode']),
+                    human(record['size']),
+                    human(record['allocated']),
+                )
+            )
+        self.table(
+            'Multiply linked regular files',
+            f'Multiple directory entries may refer to the same inode. Matching paths: {count:,}.',
+            ['Path', 'Type', 'Mode', 'Logical', 'Allocated'],
+            rows,
+        )
+
+    def show_inventory_zero(self):
+        inventory = self.data.get('inventory')
+        if inventory is None:
+            return
+        rows = []
+        count = 0
+        for path, record in inventory.items():
+            if not (record['kind'] == 'regular' and record['size'] == 0):
+                continue
+            count += 1
+            if len(rows) >= self.args.samples:
+                continue
+            rows.append(
+                (
+                    path,
+                    record['kind'],
+                    oct(record['mode']),
+                    human(record['size']),
+                    human(record['allocated']),
+                )
+            )
+        self.table(
+            'Zero-length regular files',
+            f'Empty files may still consume filesystem metadata. Matching paths: {count:,}.',
+            ['Path', 'Type', 'Mode', 'Logical', 'Allocated'],
+            rows,
+        )
+
+    def show_inventory_future(self):
+        inventory = self.data.get('inventory')
+        if inventory is None:
+            return
+        rows = []
+        count = 0
+        for path, record in inventory.items():
+            if not (record['mtime_ns'] > self.scan_timestamp_ns()):
+                continue
+            count += 1
+            if len(rows) >= self.args.samples:
+                continue
+            rows.append(
+                (
+                    path,
+                    record['kind'],
+                    oct(record['mode']),
+                    human(record['size']),
+                    human(record['allocated']),
+                )
+            )
+        self.table(
+            'Future modification timestamps',
+            f'May indicate clock skew or explicitly assigned timestamps. Matching paths: {count:,}.',
+            ['Path', 'Type', 'Mode', 'Logical', 'Allocated'],
+            rows,
+        )
+
+    def show_inventory_allocated(self):
+        inventory = self.data.get('inventory')
+        if inventory is None:
+            return
+        rows = []
+        count = 0
+        for path, record in inventory.items():
+            if not (record['kind'] == 'regular' and record['allocated'] > record['size']):
+                continue
+            count += 1
+            if len(rows) >= self.args.samples:
+                continue
+            rows.append(
+                (
+                    path,
+                    record['kind'],
+                    oct(record['mode']),
+                    human(record['size']),
+                    human(record['allocated']),
+                )
+            )
+        self.table(
+            'Allocation exceeds logical size',
+            f'Block rounding or preallocation can explain the difference. Matching paths: {count:,}.',
+            ['Path', 'Type', 'Mode', 'Logical', 'Allocated'],
+            rows,
+        )
+
+    def show_inventory_special(self):
+        inventory = self.data.get('inventory')
+        if inventory is None:
+            return
+        rows = []
+        count = 0
+        for path, record in inventory.items():
+            if not (record['kind'] in ('fifo', 'socket', 'block', 'character')):
+                continue
+            count += 1
+            if len(rows) >= self.args.samples:
+                continue
+            rows.append(
+                (
+                    path,
+                    record['kind'],
+                    oct(record['mode']),
+                    human(record['size']),
+                    human(record['allocated']),
+                )
+            )
+        self.table(
+            'Special objects',
+            f'Special objects are inspected as metadata, never read for content. Matching paths: {count:,}.',
+            ['Path', 'Type', 'Mode', 'Logical', 'Allocated'],
+            rows,
+        )
+
+    def scan_timestamp_ns(self):
+        end = datetime.datetime.fromisoformat(self.data['timestamp'])
+        return int((end.timestamp() - self.data['duration']) * 1_000_000_000)
+
+SECTION_METHODS = [
+    'summary',
+    'capacity',
+    'types',
+    'devices',
+    'numeric_owners',
+    'extensions',
+    'owners',
+    'groups',
+    'permissions',
+    'age',
+    'size',
+    'largest',
+    'oldest',
+    'newest',
+    'sparse',
+    'directories',
+    'links',
+    'duplicates',
+    'security',
+    'errors',
+    'comparison',
+]
+SECTION_METHODS.extend(['inventory_file_types', 'inventory_user_ids', 'inventory_group_ids', 'inventory_link_counts', 'inventory_device_ids', 'inventory_mode_bits', 'inventory_executable', 'inventory_unreadable', 'inventory_sticky', 'inventory_shared', 'inventory_zero', 'inventory_future', 'inventory_allocated', 'inventory_special'])
+
+ERROR_CATALOG = {
+    str(number): {
+        'symbol': symbol,
+        'description': os.strerror(number),
+    }
+    for number, symbol in errno.errorcode.items()
+}
+
+SECTION_METHODS.append('forensics')
+
+class MountNamespace:
+    def __init__(self, filename='/proc/self/mountinfo'):
+        self.filename = filename
+        self.entries = []
+        self.errors = []
+
+    @staticmethod
+    def decode(value):
+        return re.sub(r'\\([0-7]{3})', lambda match: chr(int(match.group(1), 8)), value)
+
+    def parse(self, line):
+        left, right = line.rstrip('\n').split(' - ', 1)
+        fields = left.split()
+        details = right.split()
+        if len(fields) < 6 or len(details) < 3:
+            raise ValueError('Malformed mountinfo entry')
+        major, minor = map(int, fields[2].split(':'))
+        return {
+            'mount_id': int(fields[0]),
+            'parent_id': int(fields[1]),
+            'major': major,
+            'minor': minor,
+            'device': os.makedev(major, minor),
+            'root': self.decode(fields[3]),
+            'mountpoint': self.decode(fields[4]),
+            'options': fields[5].split(','),
+            'propagation': fields[6:],
+            'filesystem': details[0],
+            'source': self.decode(details[1]),
+            'super_options': details[2].split(','),
+        }
+
+    def read(self):
+        try:
+            with open(self.filename, encoding='utf-8', errors='surrogateescape') as stream:
+                for number, line in enumerate(stream, 1):
+                    try:
+                        self.entries.append(self.parse(line))
+                    except (ValueError, IndexError) as exc:
+                        self.errors.append({'line': number, 'error': str(exc)})
+        except OSError as exc:
+            self.errors.append({'error': str(exc)})
+        return self.entries
+
+    def relevant(self, root):
+        result = []
+        for entry in self.entries:
+            point = entry['mountpoint']
+            try:
+                common = os.path.commonpath([root, point])
+            except ValueError:
+                continue
+            if common in (root, point):
+                result.append(entry)
+        return sorted(result, key=lambda entry: entry['mountpoint'])
+
+
+class AllocationStatistics:
+    def __init__(self):
+        self.count = 0
+        self.logical = 0
+        self.allocated = 0
+        self.excess = 0
+        self.deficit = 0
+        self.zero_allocated = 0
+        self.small_files = 0
+        self.mean = 0.0
+        self.m2 = 0.0
+        self.histogram = collections.Counter()
+
+    def add(self, record):
+        size = record['size']
+        allocated = record['allocated']
+        self.count += 1
+        self.logical += size
+        self.allocated += allocated
+        self.excess += max(0, allocated - size)
+        self.deficit += max(0, size - allocated)
+        if size and not allocated:
+            self.zero_allocated += 1
+        if 0 < size < 4096:
+            self.small_files += 1
+        delta = size - self.mean
+        self.mean += delta / self.count
+        self.m2 += delta * (size - self.mean)
+        bucket = size.bit_length() - 1 if size else -1
+        self.histogram[bucket] += 1
+
+    def percentile_range(self, fraction):
+        if not self.count:
+            return None
+        threshold = max(1, math.ceil(self.count * fraction))
+        cumulative = 0
+        for bucket, count in sorted(self.histogram.items()):
+            cumulative += count
+            if cumulative >= threshold:
+                if bucket == -1:
+                    return [0, 0]
+                return [1 << bucket, (1 << (bucket + 1)) - 1]
+        return None
+
+    def report(self):
+        return {
+            'regular_inodes': self.count,
+            'logical_bytes': self.logical,
+            'allocated_bytes': self.allocated,
+            'allocation_excess_bytes': self.excess,
+            'allocation_deficit_bytes': self.deficit,
+            'nonempty_zero_allocated': self.zero_allocated,
+            'sub_4k_files': self.small_files,
+            'mean_size': self.mean,
+            'size_stddev': math.sqrt(max(0, self.m2 / self.count)) if self.count else 0,
+            'median_size_range': self.percentile_range(0.5),
+            'p95_size_range': self.percentile_range(0.95),
+            'p99_size_range': self.percentile_range(0.99),
+        }
+
+
+class AttributeInspector:
+    def __init__(self, limit):
+        self.limit = limit
+        self.names = collections.Counter()
+        self.labels = collections.Counter()
+        self.errors = collections.Counter()
+        self.samples = []
+        self.inspected = 0
+
+    def inspect(self, path):
+        try:
+            names = os.listxattr(path, follow_symlinks=False)
+        except OSError as exc:
+            self.errors[errno.errorcode.get(exc.errno, str(exc.errno))] += 1
+            return
+        self.inspected += 1
+        self.names.update(names)
+        if 'security.selinux' in names:
+            try:
+                raw = os.getxattr(path, 'security.selinux', follow_symlinks=False)
+                label = raw.rstrip(b'\0').decode('utf-8', 'replace')
+                self.labels[label] += 1
+            except OSError as exc:
+                self.errors[errno.errorcode.get(exc.errno, str(exc.errno))] += 1
+        interesting = [name for name in names if name.startswith(('security.', 'system.posix_acl'))]
+        if interesting and len(self.samples) < self.limit:
+            self.samples.append({'path': path, 'attributes': interesting})
+
+    def report(self):
+        return {
+            'inspected': self.inspected,
+            'attribute_names': dict(self.names),
+            'selinux_labels': dict(self.labels),
+            'errors': dict(self.errors),
+            'samples': self.samples,
+        }
+
+
+class ExtentInspector:
+    def __init__(self, max_operations):
+        self.max_operations = max_operations
+
+    def inspect(self, path, record):
+        result = {'path': path, 'data_bytes': 0, 'hole_bytes': 0, 'ranges': 0}
+        if not hasattr(os, 'SEEK_HOLE'):
+            return {**result, 'status': 'unsupported'}
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                before = os.fstat(descriptor)
+                expected = (record['device'], record['inode'], record['size'], record['mtime_ns'], record['ctime_ns'])
+                if fingerprint(before) != expected or not stat.S_ISREG(before.st_mode):
+                    return {**result, 'status': 'changed'}
+                position = 0
+                size = before.st_size
+                while position < size and result['ranges'] < self.max_operations and not STOP.is_set():
+                    try:
+                        data = os.lseek(descriptor, position, os.SEEK_DATA)
+                    except OSError as exc:
+                        if exc.errno != errno.ENXIO:
+                            raise
+                        result['hole_bytes'] += size - position
+                        position = size
+                        break
+                    data = min(data, size)
+                    result['hole_bytes'] += data - position
+                    if data == size:
+                        position = size
+                        break
+                    hole = min(size, os.lseek(descriptor, data, os.SEEK_HOLE))
+                    if hole <= data:
+                        raise ValueError('Non-advancing extent offset')
+                    result['data_bytes'] += hole - data
+                    result['ranges'] += 1
+                    position = hole
+                unchanged = fingerprint(os.fstat(descriptor)) == fingerprint(before)
+                result['status'] = 'changed' if not unchanged else 'complete' if position == size else 'partial'
+            finally:
+                os.close(descriptor)
+        except (OSError, ValueError) as exc:
+            result['status'] = 'unavailable'
+            result['error'] = str(exc)
+        return result
+
+
+class ForensicAnalysis:
+    def __init__(self, data, args):
+        self.data = data
+        self.args = args
+        self.inventory = data.get('inventory')
+        self.allocation = AllocationStatistics()
+        self.attributes = AttributeInspector(args.samples)
+        self.findings = collections.Counter()
+        self.examples = collections.defaultdict(list)
+        self.query_results = []
+        self.query_count = 0
+        self.extent_candidates = []
+        self.user_cache = {}
+        self.group_cache = {}
+        self.seen = set()
+        self.start = time.monotonic()
+
+    def finding(self, name, path):
+        self.findings[name] += 1
+        if len(self.examples[name]) < self.args.samples:
+            self.examples[name].append(path)
+
+    def known_owner(self, value, group=False):
+        cache = self.group_cache if group else self.user_cache
+        if value not in cache:
+            try:
+                if group:
+                    grp.getgrgid(value)
+                else:
+                    pwd.getpwuid(value)
+                cache[value] = True
+            except KeyError:
+                cache[value] = False
+            except OSError:
+                cache[value] = None
+        return cache[value]
+
+    def inspect_permissions(self, path, record):
+        mode = record['mode']
+        kind = record['kind']
+        if kind == 'symlink':
+            return
+        if self.known_owner(record['uid']) is False:
+            self.finding('unresolved_uid', path)
+        if self.known_owner(record['gid'], True) is False:
+            self.finding('unresolved_gid', path)
+        if kind == 'directory' and mode & 0o002 and not mode & 0o1000:
+            self.finding('world_writable_directory_without_sticky', path)
+        if kind == 'regular':
+            if mode & 0o002 and mode & 0o111:
+                self.finding('world_writable_executable', path)
+            if mode & 0o6000 and mode & 0o022:
+                self.finding('writable_setid_file', path)
+            if mode & 0o111 and not mode & 0o444:
+                self.finding('execute_bits_without_read_bits', path)
+            if mode & 0o4000 and record['uid'] == 0:
+                self.finding('root_owned_setuid', path)
+
+    def inspect_inventory(self):
+        if self.inventory is None:
+            return
+        for path, record in self.inventory.items():
+            if STOP.is_set():
+                break
+            if self.args.query and fnmatch.fnmatch(path, self.args.query) and record['size'] >= self.args.min_size:
+                self.query_count += 1
+                if len(self.query_results) < self.args.samples:
+                    self.query_results.append({'path': path, **record})
+            key = (record['device'], record['inode'])
+            if key in self.seen:
+                continue
+            self.seen.add(key)
+            self.inspect_permissions(path, record)
+            if self.args.xattrs:
+                self.attributes.inspect(path)
+            if record['kind'] != 'regular':
+                continue
+            self.allocation.add(record)
+            if self.args.extent_probe and record['size'] > record['allocated']:
+                candidate = (record['size'] - record['allocated'], path, record)
+                heapq.heappush(self.extent_candidates, candidate)
+                if len(self.extent_candidates) > self.args.samples:
+                    heapq.heappop(self.extent_candidates)
+
+    def pressure(self):
+        rows = []
+        for filesystem in self.data['filesystems']:
+            percent = filesystem['inode_percent']
+            if percent is None:
+                status = 'unknown'
+            elif percent >= self.args.inode_critical:
+                status = 'critical'
+            elif percent >= self.args.inode_warning:
+                status = 'warning'
+            else:
+                status = 'normal'
+            rows.append({**filesystem, 'pressure': status})
+        return rows
+
+    def link_coverage(self):
+        groups = self.data['hard_links']
+        return {
+            'groups': len(groups),
+            'observed_names': sum(group['observed'] for group in groups),
+            'groups_with_unobserved_names': sum(group['observed'] < group['nlink'] for group in groups),
+            'unobserved_names_estimate': sum(max(0, group['nlink'] - group['observed']) for group in groups),
+        }
+
+    def run(self):
+        self.inspect_inventory()
+        result = {
+            'inventory_available': self.inventory is not None,
+            'pressure': self.pressure(),
+            'link_coverage': self.link_coverage(),
+            'allocation': self.allocation.report() if self.inventory is not None else None,
+            'permission_findings': dict(self.findings),
+            'permission_samples': dict(self.examples),
+            'query': {'pattern': self.args.query, 'matches': self.query_count, 'samples': self.query_results} if self.args.query else None,
+            'runtime': {
+                'python': platform.python_version(),
+                'kernel': platform.release(),
+                'peak_rss_kib': resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+            },
+        }
+        if self.args.mount_info:
+            namespace = MountNamespace()
+            namespace.read()
+            result['mount_namespace'] = namespace.relevant(self.data['root'])
+            result['mount_errors'] = namespace.errors
+        if self.args.xattrs:
+            result['attributes'] = self.attributes.report()
+        if self.args.extent_probe:
+            inspector = ExtentInspector(min(4096, self.args.max_probe_ranges))
+            result['extents'] = []
+            for _, path, record in sorted(self.extent_candidates, reverse=True):
+                if STOP.is_set():
+                    break
+                result['extents'].append(inspector.inspect(path, record))
+        result['coverage'] = scan_coverage(self.data)
+        result['duration'] = time.monotonic() - self.start
+        result['interrupted'] = STOP.is_set()
+        if STOP.is_set():
+            self.data['interrupted'] = True
+        return result
+
+
+def render_forensics(dashboard, data):
+    report = data.get('forensics')
+    if not report:
         return
-    
-    if args.no_rich:
-        global RICH_AVAILABLE
-        RICH_AVAILABLE = False
-    
-    if args.deep and args.duplicates is False:
-        args.duplicates = True
-    
-    if not RICH_AVAILABLE and not args.no_rich and not args.quiet:
-        print("Note: Install 'rich' for enhanced output", file=sys.stderr)
-    
-    if not HUMANIZE_AVAILABLE and not args.quiet:
-        print("Note: Install 'humanize' for better formatting", file=sys.stderr)
-    
-    if args.duplicates and not HASH_FAST_AVAILABLE and not args.quiet:
-        print("Note: Install 'xxhash' for faster duplicate detection", file=sys.stderr)
-    
-    if args.plot and not PLOT_AVAILABLE and not args.quiet:
-        print("Note: Install 'matplotlib' for visualization", file=sys.stderr)
-    
-    analyzer = InodeAnalyzer(
-        threads=args.threads,
-        follow_symlinks=args.symlinks,
-        exclude_patterns=args.exclude or [],
-        quiet=args.quiet
+    dashboard.table(
+        'Inode pressure assessment',
+        'Thresholds apply to filesystem-wide inode utilization.',
+        ['Filesystem', 'Utilization', 'Status'],
+        [(row['path'], row['inode_percent'], row['pressure']) for row in report['pressure']],
     )
-    
-    analyzer.analyze_directory(
-        path=args.path,
-        sample_size=args.samples,
-        deep_scan=args.deep,
-        find_duplicates=args.duplicates,
-        export_json=args.json,
-        generate_plot=args.plot,
-        age_days=args.age,
-        save_state=args.save_state,
-        load_state=args.load_state,
-        max_depth=args.max_depth
+    dashboard.table(
+        'Hard-link coverage',
+        'Unobserved names may be outside the scan scope.',
+        ['Metric', 'Count'],
+        report['link_coverage'].items(),
     )
+    if report['allocation'] is not None:
+        rows = []
+        for key, value in report['allocation'].items():
+            if key.endswith('_bytes'):
+                value = human(value)
+            elif isinstance(value, list):
+                value = ' to '.join(human(item) for item in value)
+            elif isinstance(value, float):
+                value = f'{value:,.2f}'
+            rows.append((key.replace('_', ' ').title(), value))
+        dashboard.table('Allocation profile', 'Percentiles are logarithmic bucket ranges, not exact quantiles.', ['Metric', 'Value'], rows)
+    dashboard.table(
+        'Permission findings',
+        'Metadata observations require contextual review; not vulnerability verdicts.',
+        ['Finding', 'Unique inodes', 'Example'],
+        [(key, value, report['permission_samples'][key][0]) for key, value in report['permission_findings'].items()],
+    )
+    dashboard.table(
+        'Mount namespace',
+        'Mounts containing or below the scan root; bind mounts may share a device.',
+        ['Mountpoint', 'Filesystem', 'Source', 'Options'],
+        [(row['mountpoint'], row['filesystem'], row['source'], ','.join(row['options'])) for row in report.get('mount_namespace', [])],
+    )
+    attributes = report.get('attributes')
+    if attributes:
+        for key, title in [('attribute_names', 'Extended attributes'), ('selinux_labels', 'SELinux labels'), ('errors', 'Attribute inspection errors')]:
+            dashboard.table(title, 'Unique observed inodes; attribute values other than SELinux labels are not collected.', ['Name', 'Count'], sorted(attributes[key].items()))
+    dashboard.table(
+        'Sparse extent probes',
+        'SEEK_DATA and SEEK_HOLE are filesystem-reported logical ranges, not physical extents.',
+        ['Path', 'Data', 'Holes', 'Status'],
+        [(row['path'], human(row['data_bytes']), human(row['hole_bytes']), row['status']) for row in report.get('extents', [])],
+    )
+    query = report.get('query')
+    if query:
+        dashboard.table('Inventory query', f"Matched {query['matches']:,} paths; showing bounded samples.", ['Path', 'Type', 'Size'], [(row['path'], row['kind'], human(row['size'])) for row in query['samples']])
+    dashboard.table('Scan coverage', 'Recorded attempts only; excluded and undiscovered entries are not estimated.', ['Metric', 'Value'], report.get('coverage', {}).items())
+    dashboard.table('Runtime diagnostics', 'Peak RSS is process-wide on Linux.', ['Metric', 'Value'], report['runtime'].items())
 
 
-if __name__ == "__main__":
-    main()
+def scan_coverage(data):
+    errors = sum(data['distributions']['errors'].values())
+    paths = data['counts'].get('observed_paths', 0)
+    unique = data['unique_inodes']
+    aliases = max(0, paths - unique)
+    attempted = paths + errors
+    return {
+        'observed_paths': paths,
+        'unique_inodes': unique,
+        'additional_inode_names': aliases,
+        'recorded_errors': errors,
+        'skipped_mount_entries': data['skipped_mounts'],
+        'observed_fraction_of_recorded_attempts': paths / attempted if attempted else None,
+        'partial': bool(errors or data['interrupted']),
+    }
+
+
+if __name__ == '__main__':
+    sys.exit(main())
